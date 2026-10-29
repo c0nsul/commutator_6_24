@@ -1,15 +1,38 @@
  РАСПИНОВКА ARDUINO MEGA 
 
   ВХОДЫ (диапазоны, через PC817):                                            
-    D22 ←── Диапазон 1 (160м)                                               
-    D23 ←── Диапазон 2 (80м)                                                
-    D24 ←── Диапазон 3 (40м)                                                
-    D25 ←── Диапазон 4 (20м)                                                
-    D26 ←── Диапазон 5 (15м)                                                
-    D27 ←── Диапазон 6 (10м)                                                
-
- входы экрана
-?
+    
+10м а12
+15м a11
+20м a10
+40м a9
+80м a8
+160м a7
 
 выходы для управлеия 2 реле 24 шт    
-?
+D22 white (1)
+D23 black
+D24 violet
+D25 grey
+D26 green
+D27 blue
+D28 orange
+D29 yealow
+D30 brown
+D31 red
+D32 white
+D33 black
+D34 violet
+D35 grey
+D36 green
+D37 blue
+D38 yealow
+D39 orange
+D40 red
+D41 brown
+D42 black
+D43 white 
+D44 grey
+D45 violet
+
+
