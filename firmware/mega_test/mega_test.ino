@@ -6,11 +6,12 @@
  *   2. Входы диапазонов A8–A13 (PC817)   — состояние линий, активная = LOW
  *   3. Ethernet W5500 (ICSP, CS=D10)     — статус инициализации
  *   4. Реле 1–24 на D22–D45 (акт. LOW)   — последовательное прокликивание
+ *   5. Банк A0–A7 (плата №2, кан. 9–16)  — последовательное прокликивание
  *
  * Плата:     Arduino Mega 2560 + W5500 Ethernet Shield
  * Библиотеки: LiquidCrystal_I2C, Ethernet (v2, поддерживает W5500), SPI, Wire
  *
- * Для «Мозги Б»: сменить IP на 192.168.1.106 и последний байт MAC.
+ * Для «Мозги Б»: сменить IP на 192.168.0.11 и последний байт MAC.
  */
 
 #include <Wire.h>
@@ -32,6 +33,10 @@ const uint8_t  BAND_COUNT    = 6;
 //   D50–D53 заняты SPI шилда — не используются
 const uint8_t  RELAY_PIN_START = 22;   // Реле 1 = D22
 const uint8_t  RELAY_COUNT     = 24;   // Реле 24 = D45
+
+// Банк внешних пинов: плата №2, каналы 9–16 → A0–A7 (активный LOW)
+const uint8_t  BANK_PIN_START  = A0;   // Банк 1 = A0
+const uint8_t  BANK_COUNT      = 8;    // Банк 8 = A7
 
 // LCD 1602 I2C
 const uint8_t  LCD_ADDR = 0x27;        // если экран молчит — попробовать 0x3F
@@ -73,39 +78,52 @@ uint8_t activeLines(int& lastActive) {
 
 // ------------------------- ТЕСТ РЕЛЕ -------------------------
 
+void clickPin(uint8_t pin, const char* name) {
+  char msg[17];
+  snprintf(msg, sizeof(msg), "%s -> ON", name);
+  lcdLine(1, msg);
+  Serial.println(msg);
+
+  digitalWrite(pin, LOW);          // реле ВКЛ (активный LOW)
+  delay(350);
+
+  snprintf(msg, sizeof(msg), "%s -> OK", name);
+  lcdLine(1, msg);
+  Serial.println(msg);
+
+  digitalWrite(pin, HIGH);         // реле ВЫКЛ
+  delay(150);
+}
+
 void relayTest() {
+  char name[10];
   lcdLine(0, "RELE TEST 1-24");
   for (uint8_t i = 0; i < RELAY_COUNT; i++) {
-    uint8_t pin = RELAY_PIN_START + i;
-
-    char msg[17];
-    snprintf(msg, sizeof(msg), "RELE %02u -> ON", i + 1);
-    lcdLine(1, msg);
-    Serial.println(msg);
-
-    digitalWrite(pin, LOW);        // реле ВКЛ (активный LOW)
-    delay(350);
-
-    snprintf(msg, sizeof(msg), "RELE %02u -> OK", i + 1);
-    lcdLine(1, msg);
-    Serial.println(msg);
-
-    digitalWrite(pin, HIGH);       // реле ВЫКЛ
-    delay(150);
+    snprintf(name, sizeof(name), "RELE %02u", i + 1);
+    clickPin(RELAY_PIN_START + i, name);
   }
-  lcdLine(0, "RELE TEST");
-  lcdLine(1, "ALL 24 DONE");
-  Serial.println(F("relay test done"));
+  lcdLine(0, "BANK TEST 1-8");
+  for (uint8_t i = 0; i < BANK_COUNT; i++) {
+    snprintf(name, sizeof(name), "BANK %u", i + 1);
+    clickPin(BANK_PIN_START + i, name);
+  }
+  lcdLine(0, "RELE+BANK TEST");
+  lcdLine(1, "ALL 32 DONE");
+  Serial.println(F("relay+bank test done"));
   delay(1500);
 }
 
 // ------------------------- SETUP -------------------------
 
 void setup() {
-  // Реле: сначала HIGH (выключено), потом OUTPUT — без щелчка при старте
+  // Реле и банк: сначала HIGH (выключено), потом OUTPUT — без щелчка при старте
   for (uint8_t i = 0; i < RELAY_COUNT; i++) {
     digitalWrite(RELAY_PIN_START + i, HIGH);
     pinMode(RELAY_PIN_START + i, OUTPUT);
+  }
+  for (uint8_t i = 0; i < BANK_COUNT; i++) {
+    digitalWrite(BANK_PIN_START + i, HIGH);
+    pinMode(BANK_PIN_START + i, OUTPUT);
   }
 
   // Входы диапазонов
