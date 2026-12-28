@@ -1,12 +1,15 @@
 /*
  * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
- * Версия: 0.5 (28.12.2026)
+ * Версия: 0.7 (28.12.2026)
  * ---------------------------------------------------------------
  * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
  * Различие — только настройки в EEPROM (страница /settings).
  *
  * Функции:
- *   1. Веб-сервер :80 — 6 диапазонов × 4 порта, лейблы портов (EEPROM)
+ *   1. Веб-сервер :80 — адаптивная страница (телефон/монитор): шапка
+ *      с IP+версией+текущим диапазоном, строка «2 место» (band+port пира),
+ *      6 цветных квадратов-диапазонов, один ряд из 4 портов на активном
+ *      диапазоне, лейблы портов (EEPROM)
  *   2. Диапазон: ТОЛЬКО входы A8–A13 (PC817, акт. LOW) — у нас нет
  *      аппаратных средств смены диапазона, его задаёт контроллер 6×2.
  *      Веб-выбор диапазона (webBand) ЗАКОММЕНТИРОВАН. Порт выбирается
@@ -31,7 +34,7 @@
 #include <LiquidCrystal_I2C.h>
 #include <EEPROM.h>
 
-const char FW_VERSION[] = "0.5";
+const char FW_VERSION[] = "0.7";
 
 // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -99,6 +102,7 @@ int8_t    curPort = -1;          // эффективный порт
 int8_t    appliedBand = -2;      // что реально включено в реле
 int8_t    appliedPort = -1;
 int8_t    peerBand = PEER_OFFLINE;
+int8_t    peerPort = -1;           // выбранный порт у пира (для строки «2 место»)
 uint8_t   lastPort[BAND_COUNT];
 char      labels[BAND_COUNT][PORT_COUNT][LABEL_LEN];
 IPAddress myIP, peerIP;
@@ -405,88 +409,117 @@ void sanitizeLabel(char* t) {
 void sendMainPage(EthernetClient &c) {
   sendHead(c, "200 OK", "text/html; charset=utf-8");
   c.print(F("<!DOCTYPE html><html><head><meta charset=utf-8>"
-            "<meta name=viewport content='width=device-width'>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
             "<title>Коммутатор</title><style>"
+            "*{box-sizing:border-box}"
             "body{font-family:sans-serif;background:#222;color:#eee;"
-            "text-align:center;margin:10px}"
-            ".grid{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}"
-            ".col{display:flex;flex-direction:column;gap:6px;align-items:center}"
-            "button{border:0;border-radius:8px;cursor:pointer;font-size:15px}"
-            ".band{width:96px;padding:10px;font-weight:700}"
-            ".port{width:96px;padding:8px;min-height:38px}"
-            ".off{background:#666;color:#ddd}"
+            "margin:0 auto;padding:10px;max-width:860px}"
+            ".top{display:flex;justify-content:space-between;align-items:baseline;"
+            "flex-wrap:wrap;gap:6px;border-bottom:1px solid #444;padding-bottom:8px}"
+            ".ip{color:#bbb;font-size:14px}"
+            ".ver{color:#777;font-size:12px}"
+            ".cur{font-size:18px;font-weight:700}"
+            ".peer{color:#aaa;font-size:14px;margin-top:8px}"
+            ".warn{background:#a33;color:#fff;font-weight:700;padding:10px;"
+            "font-size:18px;border-radius:8px;text-align:center;margin:10px 0}"
+            ".lbl{color:#999;font-size:13px;margin:14px 0 6px}"
+            ".bands{display:flex;gap:8px;flex-wrap:wrap}"
+            ".sq{flex:1 1 0;min-width:58px;padding:14px 4px;border-radius:10px;"
+            "text-align:center;font-weight:700;font-size:17px}"
+            ".off{background:#555;color:#ccc}"
             ".on{background:#28a428;color:#fff}"
             ".busy{background:#a33;color:#fff}"
-            ".dis{cursor:not-allowed;opacity:.75}"
-            ".ed{background:none;color:#999;font-size:13px;padding:1px}"
-            ".info{margin:8px;color:#aaa}"
-            "a{color:#8af}"
+            ".ports{display:flex;gap:8px;flex-wrap:wrap}"
+            ".pwrap{flex:1 1 0;min-width:72px;text-align:center}"
+            ".port{width:100%;padding:14px 6px;border-radius:10px;font-size:16px;"
+            "border:0;cursor:pointer;word-break:break-word}"
+            ".port.on{background:#28a428;color:#fff;"
+            "box-shadow:0 0 0 2px #6d6,0 0 12px #4a4;font-weight:700}"
+            ".port.dis{cursor:not-allowed;opacity:.55}"
+            ".ed{background:none;border:0;color:#999;font-size:13px;"
+            "cursor:pointer;padding:4px}"
+            ".foot{margin-top:14px;text-align:right}"
+            "a{color:#8af;font-size:13px}"
             "</style></head><body>"));
 
-  char hdr[128];                 // UTF-8 кириллица = 2 байта/символ!
+  char buf[128];                 // UTF-8 кириллица = 2 байта/символ!
   IPAddress lip = Ethernet.localIP();
-  snprintf(hdr, sizeof(hdr), "<h3>КОММУТАТОР — IP %u.%u.%u.%u <small style='color:#777'>v%s</small></h3>",
-           lip[0], lip[1], lip[2], lip[3], FW_VERSION);
-  c.print(hdr);
+  // Шапка: название + IP + версия | текущий диапазон
+  snprintf(buf, sizeof(buf),
+           "<div class=top><div><b>КОММУТАТОР</b> "
+           "<span class=ip>%u.%u.%u.%u</span> <span class=ver>v%s</span></div>"
+           "<div class=cur>диапазон: %s</div></div>",
+           lip[0], lip[1], lip[2], lip[3], FW_VERSION,
+           curBand >= 0 ? BAND_NAMES[curBand] : "—");
+  c.print(buf);
 
-  c.print(F("<div class=info>Peer "));
-  c.print(peerIP);
-  c.print(peerBand == PEER_OFFLINE ? F(": <b style='color:#d66'>OFFLINE</b>")
-                                  : F(": <b style='color:#6d6'>online</b>"));
-  if (hwBand >= 0) c.print(F(" | диапазон: <b>HW</b>"));
-  else c.print(F(" | <b style='color:#da6'>нет HW-сигнала</b>"));
-  c.print(F(" | <a href='/settings'>Настройки</a></div>"));
-
-  // Конфликт: аппаратная команда ведёт на диапазон, занятый пиром
-  bool conflict = bandConflict();
-  if (conflict) {
-    c.print(F("<div style='background:#a33;color:#fff;font-weight:700;"
-              "padding:10px;font-size:20px;border-radius:8px'>"
-              "ДИАПАЗОН ЗАНЯТ!!!!!</div>"));
+  // Вторая строка: состояние второй станции + HW + ссылка настроек
+  c.print(F("<div class=peer>2 место: "));
+  if (peerBand == PEER_OFFLINE) {
+    c.print(F("<b style='color:#d66'>OFFLINE</b>"));
+  } else if (peerBand < 0) {
+    c.print(F("свободно"));
+  } else {
+    snprintf(buf, sizeof(buf), "<b>%s</b>", BAND_NAMES[peerBand]);
+    c.print(buf);
+    if (peerPort >= 0) {
+      snprintf(buf, sizeof(buf), " антенна (P%d)", peerPort + 1);
+      c.print(buf);
+    }
   }
+  if (hwBand >= 0) c.print(F(" | диапазон: HW"));
+  else c.print(F(" | <b style='color:#da6'>нет HW-сигнала</b>"));
+  c.print(F("</div>"));
 
-  c.print(F("<div class=grid>"));
-  char buf[96];
+  // Место под варнинг: конфликт = HW-команда на занятый диапазон
+  bool conflict = bandConflict();
+  if (conflict) c.print(F("<div class=warn>ДИАПАЗОН ЗАНЯТ!!!!!</div>"));
+
+  // Диапазоны — цветные квадраты (индикаторы, выбор только аппаратно)
+  c.print(F("<div class=lbl>Диапазоны:</div><div class=bands>"));
   for (uint8_t ui = 0; ui < BAND_COUNT; ui++) {
     uint8_t b = BAND_UI_ORDER[ui];
-    bool busy = (b == peerBand);
-    c.print(F("<div class=col><button class='band "));
-    c.print(busy ? F("busy") : (b == curBand ? F("on") : F("off")));
-    // Кнопка-индикатор: веб-выбор диапазона отключён (нет аппаратных
-    // средств). Вернуть выбор: раскомментировать onclick и блок в doSelect.
-    // snprintf(buf,...," onclick=\"location='/set?band=%u'\"",b); c.print(buf);
-    c.print(F(" dis'>"));
+    c.print(F("<div class='sq "));
+    c.print(b == peerBand ? F("busy") : (b == curBand ? F("on") : F("off")));
+    c.print(F("'>"));
     c.print(BAND_NAMES[b]);
-    c.print(F("</button>"));
+    c.print(F("</div>"));
+  }
+  c.print(F("</div>"));
+
+  // Один ряд портов — только на активном диапазоне
+  if (curBand >= 0) {
+    snprintf(buf, sizeof(buf), "<div class=lbl>Порты на %s:</div>",
+             BAND_NAMES[curBand]);
+    c.print(buf);
+    c.print(F("<div class=ports>"));
     for (uint8_t p = 0; p < PORT_COUNT; p++) {
       // Зелёный = реле физически включено (при конфликте ничего не включено)
-      bool act = (b == appliedBand && p == appliedPort);
-      // Порты кликабельны только на текущем HW-диапазоне
-      bool disPort = busy || conflict || (b != hwBand);
-      c.print(F("<div><button class='port "));
+      bool act = (curBand == appliedBand && p == (uint8_t)appliedPort);
+      c.print(F("<div class=pwrap><button class='port "));
       c.print(act ? F("on") : F("off"));
-      if (disPort) c.print(F(" dis"));
-      c.print('\'');
-      if (disPort) {
-        c.print(F(" disabled"));
+      if (conflict) {
+        c.print(F(" dis' disabled>"));
       } else {
         snprintf(buf, sizeof(buf),
-                 " onclick=\"location='/set?band=%u&port=%u'\"", b, p);
+                 "' onclick=\"location='/set?band=%d&port=%u'\">", curBand, p);
         c.print(buf);
       }
-      c.print('>');
-      if (labels[b][p][0]) {
-        c.print(labels[b][p]);
+      if (labels[curBand][p][0]) {
+        c.print(labels[curBand][p]);
       } else {
         c.print('P');
         c.print(p + 1);
       }
-      snprintf(buf, sizeof(buf), "</button><button class=ed onclick=\"edL(%u,%u,'%s')\">✎</button></div>", b, p, labels[b][p]);
+      snprintf(buf, sizeof(buf),
+               "</button><button class=ed onclick=\"edL(%d,%u,'%s')\">"
+               "✎ править</button></div>", curBand, p, labels[curBand][p]);
       c.print(buf);
     }
     c.print(F("</div>"));
+  } else {
+    c.print(F("<div class=lbl>Нет активного диапазона</div>"));
   }
-  c.print(F("</div>"));
 
   c.print(F("<script>var S='"));
   buildState(buf, sizeof(buf));
@@ -583,10 +616,13 @@ bool readBody(EthernetClient &cl, char* buf, uint8_t n, uint16_t ms) {
   return i > 0;
 }
 
-int8_t parseBandField(const char* body) {
-  const char* p = strstr(body, "\"band\"");
+// Числовое значение поля из JSON-ответа вида {"band":2,"port":1}
+int8_t parseField(const char* body, const char* key) {
+  char pat[10];
+  snprintf(pat, sizeof(pat), "\"%s\"", key);
+  const char* p = strstr(body, pat);
   if (!p) return -3;
-  p = strchr(p, ':');
+  p = strchr(p + strlen(pat), ':');
   if (!p) return -3;
   return (int8_t)atoi(p + 1);
 }
@@ -603,11 +639,16 @@ int8_t fetchPeerBand() {
     pc.println();
     char body[48];
     if (readBody(pc, body, sizeof(body), 800)) {
-      int v = parseBandField(body);
-      if (v >= -1 && v < BAND_COUNT) res = (int8_t)v;
+      int v = parseField(body, "band");
+      if (v >= -1 && v < BAND_COUNT) {
+        res = (int8_t)v;
+        int pp = parseField(body, "port");
+        peerPort = (pp >= -1 && pp < PORT_COUNT) ? (int8_t)pp : -1;
+      }
     }
   }
   pc.stop();
+  if (res == PEER_OFFLINE) peerPort = -1;
   return res;
 }
 
@@ -617,8 +658,9 @@ void pollPeer() {
   uint32_t interval = (peerBand == PEER_OFFLINE) ? PEER_POLL_OFF_MS : PEER_POLL_MS;
   if (millis() - lastPeerPoll < interval) return;
   lastPeerPoll = millis();
-  int8_t nb = fetchPeerBand();
-  if (nb != peerBand) {
+  int8_t oldPort = peerPort;
+  int8_t nb = fetchPeerBand();    // заодно обновляет peerPort
+  if (nb != peerBand || peerPort != oldPort) {
     peerBand = nb;
     stateVer++;
     lcdDirty = true;              // конфликт мог появиться/исчезнуть
@@ -637,7 +679,7 @@ void testPeer(EthernetClient &c) {
     pc.println(F("Connection: close"));
     pc.println();
     char body[48];
-    if (readBody(pc, body, sizeof(body), 800)) band = parseBandField(body);
+    if (readBody(pc, body, sizeof(body), 800)) band = parseField(body, "band");
   }
   pc.stop();
   bool ok = (band >= -1 && band < BAND_COUNT);
