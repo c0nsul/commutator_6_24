@@ -6,11 +6,13 @@
  *
  * Функции:
  *   1. Веб-сервер :80 — 6 диапазонов × 4 порта, лейблы портов (EEPROM)
- *   2. Диапазон: приоритет входов A8–A13 (PC817, акт. LOW); без сигнала —
- *      выбор веб-кнопкой. Порт выбирается вебом всегда; на диапазоне
- *      включается его lastPort.
- *   3. Межстанционная блокировка: опрос peer GET /api/band каждые 200 мс;
- *      занятый диапазон на странице — красный, выбор запрещён (409).
+ *   2. Диапазон: ТОЛЬКО входы A8–A13 (PC817, акт. LOW) — у нас нет
+ *      аппаратных средств смены диапазона, его задаёт контроллер 6×2.
+ *      Веб-выбор диапазона (webBand) ЗАКОММЕНТИРОВАН. Порт выбирается
+ *      вебом на активном диапазоне; включается его lastPort.
+ *   3. Межстанционная блокировка: опрос peer GET /api/band каждые 200 мс
+ *      (при недоступном пире — каждые 2000 мс); занятый диапазон на
+ *      странице — красный, выбор запрещён (409).
  *   4. API: /api/band, /api/state — антифлуд по IP (429).
  *   5. /settings — смена нашего IP (EEPROM+reboot), IP пира (сразу),
  *      тест связи с пиром, Reboot (watchdog).
@@ -56,9 +58,10 @@ const uint8_t  ETH_CS_PIN = 10;
 IPAddress FALLBACK_IP(192, 168, 0, 10);    // если нет ни EEPROM-IP, ни DHCP
 IPAddress FALLBACK_PEER(192, 168, 0, 11);  // пир по умолчанию
 
-const uint32_t     PEER_POLL_MS    = 200;   // период опроса второго мозга
-const uint16_t     PEER_TIMEOUT_MS = 400;   // таймаут соединения/ответа пира
-const int8_t       PEER_OFFLINE    = -2;
+const uint32_t     PEER_POLL_MS     = 200;   // опрос пира, когда он на связи
+const uint32_t     PEER_POLL_OFF_MS = 2000;  // опрос, когда пир недоступен
+const uint16_t     PEER_TIMEOUT_MS  = 400;   // таймаут соединения/ответа пира
+const int8_t       PEER_OFFLINE     = -2;
 
 // Антифлуд: мин. интервал между запросами с одного IP
 const uint16_t RL_PAGE_MS = 40;
@@ -87,7 +90,7 @@ LiquidCrystal_I2C lcd(LCD_ADDR, 16, 2);
 EthernetServer    server(80);
 
 int8_t    hwBand  = -1;          // диапазон со входов A8–A13
-int8_t    webBand = -1;          // диапазон, выбранный вебом
+int8_t    webBand = -1;          // зарезервировано (веб-выбор диапазона отключён)
 int8_t    curBand = -1;          // эффективный диапазон (hw ? hw : web)
 int8_t    curPort = -1;          // эффективный порт
 int8_t    appliedBand = -2;      // что реально включено в реле
@@ -98,6 +101,7 @@ char      labels[BAND_COUNT][PORT_COUNT][LABEL_LEN];
 IPAddress myIP, peerIP;
 byte      mac[6];
 bool      dhcpUsed = false;
+bool      netDown  = false;      // нет линка на W5500
 uint8_t   stateVer = 0;          // версия состояния для авто-refresh страницы
 bool      lcdDirty = true;
 
@@ -200,17 +204,28 @@ void allRelaysOff() {
   for (uint8_t p = RELAY_FIRST; p <= RELAY_LAST; p++) digitalWrite(p, HIGH);
 }
 
-int8_t effBand() { return (hwBand >= 0) ? hwBand : webBand; }
+// Диапазон задаётся ТОЛЬКО аппаратно (A8–A13). Веб-выбор отключён:
+// int8_t effBand() { return (hwBand >= 0) ? hwBand : webBand; }
+int8_t effBand() { return hwBand; }
+
+// Конфликт: аппаратная команда ведёт на диапазон, занятый пиром.
+// Аппаратно ничего не делаем — ждём реакции оператора (веб-баннер +
+// "BAND ERROR" на LCD, кнопки портов заблокированы).
+bool bandConflict() { return (hwBand >= 0 && hwBand == peerBand); }
 
 // Применяет (band, port) к реле, если изменилось
 void syncRelays() {
   int8_t nb = effBand();
   int8_t np = (nb >= 0) ? (int8_t)lastPort[nb] : -1;
-  if (nb == appliedBand && np == appliedPort) return;
+  curBand = nb; curPort = np;                  // отображаемое состояние (UI/LCD)
+
+  int8_t rb = nb, rp = np;
+  if (bandConflict()) { rb = -1; rp = -1; }    // КАТЕГОРИЧЕСКИ: диапазон занят
+                                             // пиром — наши реле НЕ коммутируем
+  if (rb == appliedBand && rp == appliedPort) return;
   allRelaysOff();
-  if (nb >= 0) digitalWrite(relayPin(nb, np), LOW);
-  appliedBand = nb; appliedPort = np;
-  curBand = nb; curPort = np;
+  if (rb >= 0) digitalWrite(relayPin(rb, rp), LOW);
+  appliedBand = rb; appliedPort = rp;
   lcdDirty = true;
   stateVer++;
 }
@@ -245,7 +260,10 @@ uint16_t doSelect(int8_t b, int8_t p) {
   if (p >= PORT_COUNT) return 400;
   if (hwBand >= 0 && band != hwBand) return 423;   // диапазон задан аппаратно
   if (band == peerBand) return 409;                // занято пиром
+  if (hwBand < 0) return 423;                      // нет HW-сигнала — выбирать нечего
 
+  /* ВЕБ-ВЫБОР ДИАПАЗОНА ОТКЛЮЧЁН — нет аппаратных средств смены диапазона,
+     его задаёт контроллер 6×2. Оставлено на случай расширения:
   if (hwBand < 0 && b >= 0) {
     if (webBand == b && p < 0) {
       webBand = -1;                                // повторный клик — снять диапазон
@@ -256,6 +274,8 @@ uint16_t doSelect(int8_t b, int8_t p) {
     webBand = b;
     EEPROM.update(EE_WEBBAND, (uint8_t)webBand);
   }
+  */
+
   if (p >= 0 && lastPort[band] != p) {
     lastPort[band] = p;
     EEPROM.update(EE_LASTPORT + band, (uint8_t)p);
@@ -318,8 +338,9 @@ void redirect(EthernetClient &c, const char* to) {
 }
 
 void buildState(char* b, uint8_t n) {
-  snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"hw\":%d,\"ver\":%u}",
-           curBand, curPort, peerBand, hwBand >= 0 ? 1 : 0, stateVer);
+  snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"hw\":%d,\"net\":%d,\"ver\":%u}",
+           curBand, curPort, peerBand, hwBand >= 0 ? 1 : 0,
+           netDown ? 0 : 1, stateVer);
 }
 
 // ------------------------- ПАРСИНГ ЗАПРОСА -------------------------
@@ -410,28 +431,35 @@ void sendMainPage(EthernetClient &c) {
   c.print(peerBand == PEER_OFFLINE ? F(": <b style='color:#d66'>OFFLINE</b>")
                                   : F(": <b style='color:#6d6'>online</b>"));
   if (hwBand >= 0) c.print(F(" | диапазон: <b>HW</b>"));
+  else c.print(F(" | <b style='color:#da6'>нет HW-сигнала</b>"));
   c.print(F(" | <a href='/settings'>Настройки</a></div>"));
+
+  // Конфликт: аппаратная команда ведёт на диапазон, занятый пиром
+  bool conflict = bandConflict();
+  if (conflict) {
+    c.print(F("<div style='background:#a33;color:#fff;font-weight:700;"
+              "padding:10px;font-size:20px;border-radius:8px'>"
+              "ДИАПАЗОН ЗАНЯТ!!!!!</div>"));
+  }
 
   c.print(F("<div class=grid>"));
   char buf[96];
   for (uint8_t ui = 0; ui < BAND_COUNT; ui++) {
     uint8_t b = BAND_UI_ORDER[ui];
     bool busy = (b == peerBand);
-    bool lockBand = (hwBand >= 0) || busy;
     c.print(F("<div class=col><button class='band "));
     c.print(busy ? F("busy") : (b == curBand ? F("on") : F("off")));
-    if (lockBand) c.print(F(" dis"));
-    c.print('\'');
-    if (!lockBand) {
-      snprintf(buf, sizeof(buf), " onclick=\"location='/set?band=%u'\"", b);
-      c.print(buf);
-    }
-    c.print('>');
+    // Кнопка-индикатор: веб-выбор диапазона отключён (нет аппаратных
+    // средств). Вернуть выбор: раскомментировать onclick и блок в doSelect.
+    // snprintf(buf,...," onclick=\"location='/set?band=%u'\"",b); c.print(buf);
+    c.print(F(" dis'>"));
     c.print(BAND_NAMES[b]);
     c.print(F("</button>"));
     for (uint8_t p = 0; p < PORT_COUNT; p++) {
-      bool act = (b == curBand && p == curPort);
-      bool disPort = busy || (hwBand >= 0 && b != hwBand);
+      // Зелёный = реле физически включено (при конфликте ничего не включено)
+      bool act = (b == appliedBand && p == appliedPort);
+      // Порты кликабельны только на текущем HW-диапазоне
+      bool disPort = busy || conflict || (b != hwBand);
       c.print(F("<div><button class='port "));
       c.print(act ? F("on") : F("off"));
       if (disPort) c.print(F(" dis"));
@@ -514,10 +542,20 @@ void sendSettingsPage(EthernetClient &c) {
             "<div style='margin:10px'><a href='/'>← На главную</a></div>"
             "<div class=note>Без DHCP настраивайте устройства по одному: "
             "оба по умолчанию садятся на 192.168.0.10</div>"
-            "<script>function testP(){document.getElementById('tr').textContent='...';"
-            "fetch('/testpeer').then(function(r){return r.text()})"
-            ".then(function(t){document.getElementById('tr').textContent=t})"
-            ".catch(function(e){document.getElementById('tr').textContent='ERR '+e})}"
+            "<script>var BN=['160M','80M','40M','20M','15M','10M'];"
+            "function testP(){var el=document.getElementById('tr');"
+            "el.style.color='#8f8';el.textContent='Запрос...';"
+            "fetch('/testpeer').then(function(r){return r.json()})"
+            ".then(function(j){"
+            "if(j.ok){var b='нет (свободен)';try{var o=JSON.parse(j.resp);"
+            "if(o.band>=0&&o.band<6)b=BN[o.band]+' / P'+(o.port+1);}catch(e){}"
+            "el.style.color='#6d6';"
+            "el.innerHTML='СВЯЗЬ OK — '+j.ms+' ms — peer band: '+b"
+            "+'<br><small style=\\\"color:#888\\\">'+j.resp+'</small>'}"
+            "else{el.style.color='#d66';"
+            "el.textContent='НЕТ СВЯЗИ: '+j.peer+' ('+j.ms+' ms)';}})"
+            ".catch(function(e){el.style.color='#d66';"
+            "el.textContent='ОШИБКА: '+e;})}"
             "</script></body></html>"));
 }
 
@@ -574,12 +612,15 @@ int8_t fetchPeerBand() {
 
 unsigned long lastPeerPoll = 0;
 void pollPeer() {
-  if (millis() - lastPeerPoll < PEER_POLL_MS) return;
+  // Пир offline → редкий опрос, чтобы не висеть 66% времени в TCP-таймауте
+  uint32_t interval = (peerBand == PEER_OFFLINE) ? PEER_POLL_OFF_MS : PEER_POLL_MS;
+  if (millis() - lastPeerPoll < interval) return;
   lastPeerPoll = millis();
   int8_t nb = fetchPeerBand();
   if (nb != peerBand) {
     peerBand = nb;
     stateVer++;
+    lcdDirty = true;              // конфликт мог появиться/исчезнуть
   }
 }
 
@@ -684,8 +725,12 @@ void route(EthernetClient &c, char* path) {
     c.flush();
     c.stop();
     delay(200);
-    // Мягкий рестарт: jmp 0. WDT не используем — старый бутлоадер Mega
-    // может уйти в boot-loop (не сбрасывает WDT после reset).
+    // Мягкий рестарт: jmp 0. Периферия не сбрасывается, но: AVR-часть
+    // переинициализируется в init()/setup(), W5500 сбрасывается
+    // программно (MR_RST) внутри Ethernet.begin(), а пины реле
+    // сохраняют OUTPUT/HIGH → реле не щёлкнут. WDT не используем:
+    // старый бутлоадер Mega может уйти в boot-loop (WDT срабатывает
+    // ещё в бутлоадере, wdt_disable() в setup() не успеет).
     asm volatile("jmp 0");
   }
   sendErr(c, "404 Not Found", "Not found");
@@ -727,15 +772,25 @@ void handleHttp() {
 void lcdDraw() {
   if (!lcdDirty) return;
   lcdDirty = false;
+  if (netDown) {                          // нет линка — контроль потерян
+    lcdLine(0, "NO NETWORK!");
+    lcdLine(1, "NO CONTROL");
+    return;
+  }
   char l1[17], l2[17];
-  if (curBand >= 0) snprintf(l1, sizeof(l1), "BAND: %s", BAND_NAMES[curBand]);
-  else              snprintf(l1, sizeof(l1), "BAND: ---");
-  if (curBand < 0) {
-    l2[0] = 0;
-  } else if (labels[curBand][curPort][0]) {
-    snprintf(l2, sizeof(l2), "%s", labels[curBand][curPort]);
+  if (curBand >= 0) {
+    if (hwBand >= 0) snprintf(l1, sizeof(l1), "BAND: %s", BAND_NAMES[curBand]);
+    else             snprintf(l1, sizeof(l1), "BAND:%s WEB", BAND_NAMES[curBand]);
+    if (bandConflict()) {
+      snprintf(l2, sizeof(l2), "BAND ERROR");
+    } else if (labels[curBand][curPort][0]) {
+      snprintf(l2, sizeof(l2), "%s", labels[curBand][curPort]);
+    } else {
+      snprintf(l2, sizeof(l2), "PORT %u", curPort + 1);
+    }
   } else {
-    snprintf(l2, sizeof(l2), "PORT %u", curPort + 1);
+    snprintf(l1, sizeof(l1), "NO HW SIGNAL");   // нет входов от 6×2
+    l2[0] = 0;
   }
   lcdLine(0, l1);
   lcdLine(1, l2);
@@ -794,12 +849,27 @@ void setup() {
   lcdDirty = true;
 }
 
-unsigned long lastMaintain = 0;
+unsigned long lastMaintain  = 0;
+unsigned long lastLinkCheck = 0;
 
 void loop() {
   pollInputs();
+  syncRelays();                    // ловит и peer-события (конфликт вкл/выкл)
+
+  // Контроль линка раз в секунду: кабель вытащили → LCD + пауза опроса пира
+  if (millis() - lastLinkCheck > 1000) {
+    lastLinkCheck = millis();
+    bool down = (Ethernet.linkStatus() != LinkON);
+    if (down != netDown) {
+      netDown = down;
+      if (down) peerBand = PEER_OFFLINE;
+      lcdDirty = true;
+      stateVer++;
+    }
+  }
+
   handleHttp();
-  pollPeer();
+  if (!netDown) pollPeer();
   lcdDraw();
   if (dhcpUsed && millis() - lastMaintain > 30000) {
     lastMaintain = millis();
