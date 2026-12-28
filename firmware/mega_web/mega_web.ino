@@ -1,6 +1,6 @@
 /*
  * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
- * Версия: 0.7 (28.12.2026)
+ * Версия: 0.8 (28.12.2026)
  * ---------------------------------------------------------------
  * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
  * Различие — только настройки в EEPROM (страница /settings).
@@ -34,7 +34,7 @@
 #include <LiquidCrystal_I2C.h>
 #include <EEPROM.h>
 
-const char FW_VERSION[] = "0.7";
+const char FW_VERSION[] = "0.8";
 
 // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -345,8 +345,8 @@ void redirect(EthernetClient &c, const char* to) {
 }
 
 void buildState(char* b, uint8_t n) {
-  snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"hw\":%d,\"net\":%d,\"ver\":%u,\"fw\":\"%s\"}",
-           curBand, curPort, peerBand, hwBand >= 0 ? 1 : 0,
+  snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"hw\":%d,\"net\":%d,\"ver\":%u,\"fw\":\"%s\"}",
+           curBand, curPort, peerBand, peerPort, hwBand >= 0 ? 1 : 0,
            netDown ? 0 : 1, stateVer, FW_VERSION);
 }
 
@@ -444,14 +444,17 @@ void sendMainPage(EthernetClient &c) {
 
   char buf[128];                 // UTF-8 кириллица = 2 байта/символ!
   IPAddress lip = Ethernet.localIP();
-  // Шапка: название + IP + версия | текущий диапазон
-  snprintf(buf, sizeof(buf),
-           "<div class=top><div><b>КОММУТАТОР</b> "
-           "<span class=ip>%u.%u.%u.%u</span> <span class=ver>v%s</span></div>"
-           "<div class=cur>диапазон: %s</div></div>",
-           lip[0], lip[1], lip[2], lip[3], FW_VERSION,
-           curBand >= 0 ? BAND_NAMES[curBand] : "—");
+  // Шапка: название + IP + версия | текущий диапазон.
+  // Статика — через F() в PROGMEM, snprintf только под числа:
+  // так переполнение невозможно в принципе.
+  c.print(F("<div class=top><div><b>КОММУТАТОР</b> <span class=ip>"));
+  snprintf(buf, sizeof(buf), "%u.%u.%u.%u", lip[0], lip[1], lip[2], lip[3]);
   c.print(buf);
+  c.print(F("</span> <span class=ver>v"));
+  c.print(FW_VERSION);
+  c.print(F("</span></div><div class=cur>диапазон: "));
+  c.print(curBand >= 0 ? BAND_NAMES[curBand] : "—");
+  c.print(F("</div></div>"));
 
   // Вторая строка: состояние второй станции + HW + ссылка настроек
   c.print(F("<div class=peer>2 место: "));
@@ -495,7 +498,8 @@ void sendMainPage(EthernetClient &c) {
     c.print(F("<div class=ports>"));
     for (uint8_t p = 0; p < PORT_COUNT; p++) {
       // Зелёный = реле физически включено (при конфликте ничего не включено)
-      bool act = (curBand == appliedBand && p == (uint8_t)appliedPort);
+      bool act = (curBand == appliedBand && appliedPort >= 0 &&
+                  p == (uint8_t)appliedPort);
       c.print(F("<div class=pwrap><button class='port "));
       c.print(act ? F("on") : F("off"));
       if (conflict) {
@@ -622,8 +626,9 @@ int8_t parseField(const char* body, const char* key) {
   snprintf(pat, sizeof(pat), "\"%s\"", key);
   const char* p = strstr(body, pat);
   if (!p) return -3;
-  p = strchr(p + strlen(pat), ':');
-  if (!p) return -3;
+  p += strlen(pat);
+  while (*p == ' ' || *p == '\t') p++;
+  if (*p != ':') return -3;         // ключ найден, но это не пара key:value
   return (int8_t)atoi(p + 1);
 }
 
@@ -710,7 +715,7 @@ void route(EthernetClient &c, char* path) {
   }
   if (strncmp(path, "/api/state", 10) == 0 && (path[10] == 0 || path[10] == '?')) {
     if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
-    char b[80];
+    char b[96];
     buildState(b, sizeof(b));
     return sendJson(c, "200 OK", b);
   }

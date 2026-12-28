@@ -5,7 +5,7 @@
 - `mega_web`: менять `FW_VERSION` (одно место) + строку `Версия:` в шапке файла.
   Версия выводится: LCD при загрузке, `/`, `/settings`, `/api/state` (`"fw"`), Serial.
 - `mega_test`: строка версии в шапке + текст `mega 6x24 vX.Y` на LCD.
-- Текущие версии: mega_web **v0.7**, mega_test **v0.2**.
+- Текущие версии: mega_web **v0.8**, mega_test **v0.2**.
 
 ## Проверка компиляции без Arduino IDE
 ```bash
