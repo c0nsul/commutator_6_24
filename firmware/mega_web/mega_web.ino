@@ -1,6 +1,6 @@
 /*
  * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
- * Версия: 0.8 (28.12.2026)
+ * Версия: 1.6 (28.12.2026)
  * ---------------------------------------------------------------
  * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
  * Различие — только настройки в EEPROM (страница /settings).
@@ -34,7 +34,7 @@
 #include <LiquidCrystal_I2C.h>
 #include <EEPROM.h>
 
-const char FW_VERSION[] = "0.8";
+const char FW_VERSION[] = "1.6";
 
 // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -345,9 +345,10 @@ void redirect(EthernetClient &c, const char* to) {
 }
 
 void buildState(char* b, uint8_t n) {
-  snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"hw\":%d,\"net\":%d,\"ver\":%u,\"fw\":\"%s\"}",
+  snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"hw\":%d,\"net\":%d,\"ls\":%d,\"hs\":%d,\"ver\":%u,\"fw\":\"%s\"}",
            curBand, curPort, peerBand, peerPort, hwBand >= 0 ? 1 : 0,
-           netDown ? 0 : 1, stateVer, FW_VERSION);
+           netDown ? 0 : 1, Ethernet.linkStatus(), Ethernet.hardwareStatus(),
+           stateVer, FW_VERSION);
 }
 
 // ------------------------- ПАРСИНГ ЗАПРОСА -------------------------
@@ -413,25 +414,25 @@ void sendMainPage(EthernetClient &c) {
             "<title>Коммутатор</title><style>"
             "*{box-sizing:border-box}"
             "body{font-family:sans-serif;background:#222;color:#eee;"
-            "margin:0 auto;padding:10px;max-width:860px}"
+            "margin:0 auto;padding:12px;max-width:none}"
             ".top{display:flex;justify-content:space-between;align-items:baseline;"
             "flex-wrap:wrap;gap:6px;border-bottom:1px solid #444;padding-bottom:8px}"
             ".ip{color:#bbb;font-size:14px}"
             ".ver{color:#777;font-size:12px}"
             ".cur{font-size:18px;font-weight:700}"
-            ".peer{color:#aaa;font-size:14px;margin-top:8px}"
+            ".peer{color:#aaa;font-size:15px;margin-top:8px;text-align:center}"
             ".warn{background:#a33;color:#fff;font-weight:700;padding:10px;"
             "font-size:18px;border-radius:8px;text-align:center;margin:10px 0}"
-            ".lbl{color:#999;font-size:13px;margin:14px 0 6px}"
+            ".lbl{color:#999;font-size:14px;margin:16px 0 8px;text-align:center}"
             ".bands{display:flex;gap:8px;flex-wrap:wrap}"
-            ".sq{flex:1 1 0;min-width:58px;padding:14px 4px;border-radius:10px;"
-            "text-align:center;font-weight:700;font-size:17px}"
+            ".sq{flex:1 1 0;min-width:58px;padding:20px 4px;border-radius:10px;"
+            "text-align:center;font-weight:700;font-size:20px}"
             ".off{background:#555;color:#ccc}"
             ".on{background:#28a428;color:#fff}"
             ".busy{background:#a33;color:#fff}"
             ".ports{display:flex;gap:8px;flex-wrap:wrap}"
             ".pwrap{flex:1 1 0;min-width:72px;text-align:center}"
-            ".port{width:100%;padding:14px 6px;border-radius:10px;font-size:16px;"
+            ".port{width:100%;padding:18px 6px;border-radius:10px;font-size:18px;"
             "border:0;cursor:pointer;word-break:break-word}"
             ".port.on{background:#28a428;color:#fff;"
             "box-shadow:0 0 0 2px #6d6,0 0 12px #4a4;font-weight:700}"
@@ -524,6 +525,9 @@ void sendMainPage(EthernetClient &c) {
   } else {
     c.print(F("<div class=lbl>Нет активного диапазона</div>"));
   }
+
+  // Футер: ссылка на настройки
+  c.print(F("<div class=foot><a href='/settings'>Настройки</a></div>"));
 
   c.print(F("<script>var S='"));
   buildState(buf, sizeof(buf));
@@ -715,7 +719,7 @@ void route(EthernetClient &c, char* path) {
   }
   if (strncmp(path, "/api/state", 10) == 0 && (path[10] == 0 || path[10] == '?')) {
     if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
-    char b[96];
+    char b[160];
     buildState(b, sizeof(b));
     return sendJson(c, "200 OK", b);
   }
@@ -848,8 +852,10 @@ void lcdDraw() {
       snprintf(l2, sizeof(l2), "PORT %u", curPort + 1);
     }
   } else {
-    snprintf(l1, sizeof(l1), "NO HW SIGNAL");   // нет входов от 6×2
-    l2[0] = 0;
+    // Нет входов от 6×2: строка 1 = IP (видно, что жива), строка 2 = причина
+    IPAddress lip = Ethernet.localIP();
+    snprintf(l1, sizeof(l1), "IP:%u.%u.%u.%u", lip[0], lip[1], lip[2], lip[3]);
+    snprintf(l2, sizeof(l2), "NO HW BAND v%s", FW_VERSION);  // +версия, 15 симв.
   }
   lcdLine(0, l1);
   lcdLine(1, l2);
@@ -909,12 +915,14 @@ void setup() {
   Serial.print(F("mega_web v"));
   Serial.println(FW_VERSION);
 
-  lcd.init();
+  lcd.begin();
   lcd.backlight();
+  // Сплэш: EW8ZO commutator / ver X.Y, пауза — успеть прочитать версию
   char bootL2[17];
-  snprintf(bootL2, sizeof(bootL2), "commutator v%s", FW_VERSION);
-  lcdLine(0, "MOZGI WEB");
+  snprintf(bootL2, sizeof(bootL2), "ver %s", FW_VERSION);
+  lcdLine(0, "EW8ZO commutator");
   lcdLine(1, bootL2);
+  delay(3000);
 
   netInit();
   pollInputs();
@@ -932,7 +940,9 @@ void loop() {
   // Контроль линка раз в секунду: кабель вытащили → LCD + пауза опроса пира
   if (millis() - lastLinkCheck > 1000) {
     lastLinkCheck = millis();
-    bool down = (Ethernet.linkStatus() != LinkON);
+    // Unknown (клон-чип, VERSIONR не распознан) != «нет линка»:
+    // падение считаем только по явному LinkOFF, иначе LCD врёт при живой сети
+    bool down = (Ethernet.linkStatus() == LinkOFF);
     if (down != netDown) {
       netDown = down;
       if (down) peerBand = PEER_OFFLINE;
