@@ -1,5 +1,6 @@
 /*
  * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
+ * Версия: 0.3 (28.12.2026)
  * ---------------------------------------------------------------
  * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
  * Различие — только настройки в EEPROM (страница /settings).
@@ -29,6 +30,8 @@
 #include <Ethernet.h>
 #include <LiquidCrystal_I2C.h>
 #include <EEPROM.h>
+
+const char FW_VERSION[] = "0.3";
 
 // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -259,8 +262,8 @@ uint16_t doSelect(int8_t b, int8_t p) {
   if (band < 0 || band >= BAND_COUNT) return 400;
   if (p >= PORT_COUNT) return 400;
   if (hwBand >= 0 && band != hwBand) return 423;   // диапазон задан аппаратно
-  if (band == peerBand) return 409;                // занято пиром
   if (hwBand < 0) return 423;                      // нет HW-сигнала — выбирать нечего
+  if (band == peerBand) return 409;                // занято пиром
 
   /* ВЕБ-ВЫБОР ДИАПАЗОНА ОТКЛЮЧЁН — нет аппаратных средств смены диапазона,
      его задаёт контроллер 6×2. Оставлено на случай расширения:
@@ -338,9 +341,9 @@ void redirect(EthernetClient &c, const char* to) {
 }
 
 void buildState(char* b, uint8_t n) {
-  snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"hw\":%d,\"net\":%d,\"ver\":%u}",
+  snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"hw\":%d,\"net\":%d,\"ver\":%u,\"fw\":\"%s\"}",
            curBand, curPort, peerBand, hwBand >= 0 ? 1 : 0,
-           netDown ? 0 : 1, stateVer);
+           netDown ? 0 : 1, stateVer, FW_VERSION);
 }
 
 // ------------------------- ПАРСИНГ ЗАПРОСА -------------------------
@@ -422,8 +425,8 @@ void sendMainPage(EthernetClient &c) {
 
   char hdr[80];
   IPAddress lip = Ethernet.localIP();
-  snprintf(hdr, sizeof(hdr), "<h3>КОММУТАТОР — IP %u.%u.%u.%u</h3>",
-           lip[0], lip[1], lip[2], lip[3]);
+  snprintf(hdr, sizeof(hdr), "<h3>КОММУТАТОР — IP %u.%u.%u.%u <small style='color:#777'>v%s</small></h3>",
+           lip[0], lip[1], lip[2], lip[3], FW_VERSION);
   c.print(hdr);
 
   c.print(F("<div class=info>Peer "));
@@ -478,7 +481,7 @@ void sendMainPage(EthernetClient &c) {
         c.print('P');
         c.print(p + 1);
       }
-      snprintf(buf, sizeof(buf), "</button><button class=ed onclick=\"edL(%u,%u)\">✎</button></div>", b, p);
+      snprintf(buf, sizeof(buf), "</button><button class=ed onclick=\"edL(%u,%u,'%s')\">✎</button></div>", b, p, labels[b][p]);
       c.print(buf);
     }
     c.print(F("</div>"));
@@ -491,9 +494,9 @@ void sendMainPage(EthernetClient &c) {
   c.print(F("';setInterval(function(){fetch('/api/state').then(function(r){"
             "return r.text()}).then(function(t){if(t!=S)location.reload()})"
             ".catch(function(){})},1000);"
-            "function edL(b,p){var t=prompt('LABEL порта (лат., до 15):','');"
+            "function edL(b,p,cur){var t=prompt('LABEL порта (лат., до 15):',cur);"
             "if(t!==null){fetch('/label?b='+b+'&p='+p+'&t='+"
-            "encodeURIComponent(t)).then(function(){location.reload()})}}"
+            "encodeURIComponent(t.slice(0,15))).then(function(){location.reload()})}}"
             "</script></body></html>"));
 }
 
@@ -525,8 +528,8 @@ void sendSettingsPage(EthernetClient &c) {
 
   char buf[96];
   IPAddress lip = Ethernet.localIP();
-  snprintf(buf, sizeof(buf), "<div>Текущий IP: <b>%u.%u.%u.%u</b>%s</div>",
-           lip[0], lip[1], lip[2], lip[3], dhcpUsed ? " (DHCP)" : "");
+  snprintf(buf, sizeof(buf), "<div>Текущий IP: <b>%u.%u.%u.%u</b>%s | v%s</div>",
+           lip[0], lip[1], lip[2], lip[3], dhcpUsed ? " (DHCP)" : "", FW_VERSION);
   c.print(buf);
 
   c.print(F("<form action='/setip'>Наш IP: "));
@@ -547,11 +550,9 @@ void sendSettingsPage(EthernetClient &c) {
             "el.style.color='#8f8';el.textContent='Запрос...';"
             "fetch('/testpeer').then(function(r){return r.json()})"
             ".then(function(j){"
-            "if(j.ok){var b='нет (свободен)';try{var o=JSON.parse(j.resp);"
-            "if(o.band>=0&&o.band<6)b=BN[o.band]+' / P'+(o.port+1);}catch(e){}"
+            "if(j.ok){var b=(j.band>=0&&j.band<6)?(BN[j.band]):'нет (свободен)';"
             "el.style.color='#6d6';"
-            "el.innerHTML='СВЯЗЬ OK — '+j.ms+' ms — peer band: '+b"
-            "+'<br><small style=\\\"color:#888\\\">'+j.resp+'</small>'}"
+            "el.textContent='СВЯЗЬ OK — '+j.ms+' ms — peer band: '+b;}"
             "else{el.style.color='#d66';"
             "el.textContent='НЕТ СВЯЗИ: '+j.peer+' ('+j.ms+' ms)';}})"
             ".catch(function(e){el.style.color='#d66';"
@@ -630,20 +631,28 @@ void testPeer(EthernetClient &c) {
   unsigned long t0 = millis();
   EthernetClient pc;
   pc.setConnectionTimeout(PEER_TIMEOUT_MS);
-  bool ok = false;
-  char body[48] = "";
+  int8_t band = -3;
   if (pc.connect(peerIP, 80)) {
     pc.println(F("GET /api/band HTTP/1.0"));
     pc.println(F("Connection: close"));
     pc.println();
-    ok = readBody(pc, body, sizeof(body), 800);
+    char body[48];
+    if (readBody(pc, body, sizeof(body), 800)) band = parseBandField(body);
   }
   pc.stop();
-  char out[110];
-  snprintf(out, sizeof(out), "{\"ok\":%s,\"ms\":%lu,\"peer\":\"%u.%u.%u.%u\",\"resp\":\"%s\"}",
-           ok ? "true" : "false", (unsigned long)(millis() - t0),
-           peerIP[0], peerIP[1], peerIP[2], peerIP[3],
-           ok ? body : "no connect");
+  bool ok = (band >= -1 && band < BAND_COUNT);
+  char out[96];
+  if (ok) {
+    snprintf(out, sizeof(out),
+             "{\"ok\":true,\"ms\":%lu,\"peer\":\"%u.%u.%u.%u\",\"band\":%d}",
+             (unsigned long)(millis() - t0),
+             peerIP[0], peerIP[1], peerIP[2], peerIP[3], band);
+  } else {
+    snprintf(out, sizeof(out),
+             "{\"ok\":false,\"ms\":%lu,\"peer\":\"%u.%u.%u.%u\"}",
+             (unsigned long)(millis() - t0),
+             peerIP[0], peerIP[1], peerIP[2], peerIP[3]);
+  }
   sendJson(c, "200 OK", out);
 }
 
@@ -657,13 +666,13 @@ void route(EthernetClient &c, char* path) {
     if (!rateOk(rip, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return sendMainPage(c);
   }
-  if (strncmp(path, "/api/state", 10) == 0) {
+  if (strncmp(path, "/api/state", 10) == 0 && (path[10] == 0 || path[10] == '?')) {
     if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     char b[80];
     buildState(b, sizeof(b));
     return sendJson(c, "200 OK", b);
   }
-  if (strncmp(path, "/api/band", 9) == 0) {
+  if (strncmp(path, "/api/band", 9) == 0 && (path[9] == 0 || path[9] == '?')) {
     if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     snprintf(buf, sizeof(buf), "{\"band\":%d,\"port\":%d}", curBand, curPort);
     return sendJson(c, "200 OK", buf);
@@ -740,9 +749,10 @@ void handleHttp() {
   EthernetClient client = server.available();
   if (!client) return;
 
-  char req[96];
+  char req[160];
   uint8_t n = 0;
-  unsigned long dl = millis() + 500;
+  // Нормальный GET приходит за ~1 мс; >150 мс молчания = брошенный клиент
+  unsigned long dl = millis() + 150;
   while (client.connected() && millis() < dl) {
     if (client.available()) {
       char ch = client.read();
@@ -753,7 +763,7 @@ void handleHttp() {
   req[n] = 0;
 
   // слить остаток заголовков (короткое окно)
-  dl = millis() + 50;
+  dl = millis() + 30;
   while (client.available() && millis() < dl) client.read();
 
   if (strncmp(req, "GET ", 4) == 0) {
@@ -811,10 +821,10 @@ void netInit() {
   server.begin();
 
   IPAddress lip = Ethernet.localIP();
-  char buf[17];
-  snprintf(buf, sizeof(buf), "IP:%u.%u.%u.%u", lip[0], lip[1], lip[2], lip[3]);
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%u.%u.%u.%u", lip[0], lip[1], lip[2], lip[3]);
   lcdLine(0, "NET OK");
-  lcdLine(1, buf);
+  lcdLine(1, buf);                    // IP ≤15 символов — влезает всегда
   Serial.print(F("IP: "));
   Serial.println(lip);
   delay(2500);                               // показать IP при загрузке
@@ -823,26 +833,38 @@ void netInit() {
 // ------------------------- SETUP / LOOP -------------------------
 
 void setup() {
-  // Реле и банк: сначала HIGH (выкл.), потом OUTPUT — без щелчка при старте
+  // Сначала входы и конфиг — чтобы при ТЁПЛОМ рестарте (jmp 0) сохранить
+  // активное реле: keepPin держим LOW, остальные HIGH. При холодном старте
+  // пины в Hi-Z, записи HIGH→OUTPUT идут микросекунды — ложного включения нет.
+  for (uint8_t i = 0; i < BAND_COUNT; i++) pinMode(BAND_PINS[i], INPUT_PULLUP);
+  cfgLoad();
+
+  hwBand = readHwRaw();                  // сырое чтение для keepPin
+  hwCandidate = hwBand;
+  uint8_t keepPin = (hwBand >= 0) ? relayPin(hwBand, lastPort[hwBand]) : 0;
   for (uint8_t p = RELAY_FIRST; p <= RELAY_LAST; p++) {
-    digitalWrite(p, HIGH);
+    digitalWrite(p, (p == keepPin) ? LOW : HIGH);
     pinMode(p, OUTPUT);
   }
   for (uint8_t i = 0; i < BANK_COUNT; i++) {
     digitalWrite(BANK_PIN_START + i, HIGH);
     pinMode(BANK_PIN_START + i, OUTPUT);
   }
-  for (uint8_t i = 0; i < BAND_COUNT; i++) pinMode(BAND_PINS[i], INPUT_PULLUP);
+  // applied* уже соответствует железу → syncRelays не будет дёргать реле
+  appliedBand = hwBand;
+  appliedPort = (hwBand >= 0) ? (int8_t)lastPort[hwBand] : (int8_t)-1;
 
   Serial.begin(115200);
-  Serial.println(F("mega_web start"));
+  Serial.print(F("mega_web v"));
+  Serial.println(FW_VERSION);
 
   lcd.init();
   lcd.backlight();
+  char bootL2[17];
+  snprintf(bootL2, sizeof(bootL2), "commutator v%s", FW_VERSION);
   lcdLine(0, "MOZGI WEB");
-  lcdLine(1, "commutator 6x24");
+  lcdLine(1, bootL2);
 
-  cfgLoad();
   netInit();
   pollInputs();
   syncRelays();
@@ -873,6 +895,12 @@ void loop() {
   lcdDraw();
   if (dhcpUsed && millis() - lastMaintain > 30000) {
     lastMaintain = millis();
-    Ethernet.maintain();                     // продление DHCP-аренды
+    uint8_t r = Ethernet.maintain();         // продление DHCP-аренды
+    if (r == 1 || r == 3) {                  // renew/rebind fail — IP недействителен
+      netDown = true;
+      peerBand = PEER_OFFLINE;
+      lcdDirty = true;
+      stateVer++;
+    }
   }
 }
