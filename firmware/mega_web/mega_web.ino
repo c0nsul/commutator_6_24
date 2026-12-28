@@ -1,6 +1,6 @@
 /*
  * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
- * Версия: 0.3 (28.12.2026)
+ * Версия: 0.5 (28.12.2026)
  * ---------------------------------------------------------------
  * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
  * Различие — только настройки в EEPROM (страница /settings).
@@ -31,7 +31,7 @@
 #include <LiquidCrystal_I2C.h>
 #include <EEPROM.h>
 
-const char FW_VERSION[] = "0.3";
+const char FW_VERSION[] = "0.5";
 
 // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -423,7 +423,7 @@ void sendMainPage(EthernetClient &c) {
             "a{color:#8af}"
             "</style></head><body>"));
 
-  char hdr[80];
+  char hdr[128];                 // UTF-8 кириллица = 2 байта/символ!
   IPAddress lip = Ethernet.localIP();
   snprintf(hdr, sizeof(hdr), "<h3>КОММУТАТОР — IP %u.%u.%u.%u <small style='color:#777'>v%s</small></h3>",
            lip[0], lip[1], lip[2], lip[3], FW_VERSION);
@@ -730,7 +730,9 @@ void route(EthernetClient &c, char* path) {
     return testPeer(c);
   }
   if (strcmp(path, "/reboot") == 0) {
-    sendErr(c, "200 OK", "Rebooting...");
+    sendHead(c, "200 OK", "text/html; charset=utf-8");
+    c.print(F("<meta charset=utf-8><body style='background:#222;color:#eee;"
+              "font-family:sans-serif;text-align:center'><h3>Rebooting...</h3>"));
     c.flush();
     c.stop();
     delay(200);
@@ -839,10 +841,12 @@ void setup() {
   for (uint8_t i = 0; i < BAND_COUNT; i++) pinMode(BAND_PINS[i], INPUT_PULLUP);
   cfgLoad();
 
-  hwBand = readHwRaw();                  // сырое чтение для keepPin
-  hwCandidate = hwBand;
+  hwBand = readHwRaw();                  // сырое чтение (без антидребезга —
+  hwCandidate = hwBand;                  // шум скорректирует pollInputs за ~30 мс)
   uint8_t keepPin = (hwBand >= 0) ? relayPin(hwBand, lastPort[hwBand]) : 0;
   for (uint8_t p = RELAY_FIRST; p <= RELAY_LAST; p++) {
+    // keepPin: digitalWrite(LOW) до OUTPUT — реле включается сразу при
+    // установке OUTPUT (микросекунды). Это ПЛАНИРУЕМОЕ включение, не щелчок.
     digitalWrite(p, (p == keepPin) ? LOW : HIGH);
     pinMode(p, OUTPUT);
   }
