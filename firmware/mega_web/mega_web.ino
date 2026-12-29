@@ -1,6 +1,6 @@
 /*
  * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
- * Версия: 1.6 (28.12.2026)
+ * Версия: 1.7 (29.12.2026)
  * ---------------------------------------------------------------
  * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
  * Различие — только настройки в EEPROM (страница /settings).
@@ -31,10 +31,11 @@
 #include <Wire.h>
 #include <SPI.h>
 #include <Ethernet.h>
+#include <utility/w5100.h>    // W5100Class::socketStatus / SnSR::execCmdSn — санитар сокетов
 #include <LiquidCrystal_I2C.h>
 #include <EEPROM.h>
 
-const char FW_VERSION[] = "1.6";
+const char FW_VERSION[] = "1.7";
 
 // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -345,10 +346,14 @@ void redirect(EthernetClient &c, const char* to) {
 }
 
 void buildState(char* b, uint8_t n) {
-  snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"hw\":%d,\"net\":%d,\"ls\":%d,\"hs\":%d,\"ver\":%u,\"fw\":\"%s\"}",
+  // Сырые статусы аппаратных сокетов (SnSR hex) — видно зомби вживую
+  char sk[2 * MAX_SOCK_NUM + 1];
+  for (uint8_t i = 0; i < MAX_SOCK_NUM; i++)
+    snprintf(sk + 2 * i, 3, "%02x", EthernetClient(i).status());
+  snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"hw\":%d,\"net\":%d,\"ls\":%d,\"hs\":%d,\"sk\":\"%s\",\"ver\":%u,\"fw\":\"%s\"}",
            curBand, curPort, peerBand, peerPort, hwBand >= 0 ? 1 : 0,
            netDown ? 0 : 1, Ethernet.linkStatus(), Ethernet.hardwareStatus(),
-           stateVer, FW_VERSION);
+           sk, stateVer, FW_VERSION);
 }
 
 // ------------------------- ПАРСИНГ ЗАПРОСА -------------------------
@@ -930,8 +935,25 @@ void setup() {
   lcdDirty = true;
 }
 
+// Санитар сокетов: клиент, пропавший без FIN (таймаут браузера и т.п.),
+// оставляет сокет навсегда в FIN_WAIT/LAST_ACK/TIME_WAIT/CLOSING — у W5100
+// их всего 4: зомби съедают слушателя :80 → веб мёртв при живом ping.
+void sockJanitor() {
+  bool haveListen = false;
+  for (uint8_t i = 0; i < MAX_SOCK_NUM; i++) {
+    uint8_t s = EthernetClient(i).status();   // SnSR через friend-доступ клиента
+    if (s == SnSR::LISTEN) { haveListen = true; continue; }
+    if (s == SnSR::FIN_WAIT || s == SnSR::CLOSING ||
+        s == SnSR::TIME_WAIT || s == SnSR::LAST_ACK) {
+      W5100Class::execCmdSn(i, Sock_CLOSE);  // зомби → CLOSED, available() переслушает
+    }
+  }
+  if (!haveListen) server.begin();   // слушатель потерян — поднять заново
+}
+
 unsigned long lastMaintain  = 0;
 unsigned long lastLinkCheck = 0;
+unsigned long lastJanitor   = 0;
 
 void loop() {
   pollInputs();
@@ -949,6 +971,11 @@ void loop() {
       lcdDirty = true;
       stateVer++;
     }
+  }
+
+  if (millis() - lastJanitor > 10000) {
+    lastJanitor = millis();
+    sockJanitor();
   }
 
   handleHttp();
