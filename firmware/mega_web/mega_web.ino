@@ -1,6 +1,6 @@
 /*
  * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
- * Версия: 1.7 (29.12.2026)
+ * Версия: 2.4 (29.12.2026)
  * ---------------------------------------------------------------
  * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
  * Различие — только настройки в EEPROM (страница /settings).
@@ -19,10 +19,15 @@
  *      странице — красный, выбор запрещён (409).
  *   4. API: /api/band, /api/state — антифлуд по IP (429).
  *   5. /settings — смена нашего IP (EEPROM+reboot), IP пира (сразу),
- *      тест связи с пиром, Reboot (watchdog).
+ *      тест связи с пиром, Reboot (watchdog), живой JSON наш+пир
+ *      (пир проксируется сервером через /peerstate — CORS не нужен).
  *   6. LCD 1602: строка1 "BAND: xxM", строка2 "PORT n" или лейбл.
- *   7. Сеть: IP из EEPROM → иначе DHCP (~5с) → fallback 192.168.0.10.
+ *   7. Сеть: только статика — IP из EEPROM → fallback 192.168.0.10.
  *      MAC генерируется при 1-м старте и хранится в EEPROM.
+ *   8. Потеря сети: W5100 не видит PHY-линк → эвристика: >20с без ответа
+ *      пира и без входящего HTTP → LCD NO NETWORK. Лечится само.
+ *   9. /relaytest — тест 24 реле: кнопки ON/OFF + прогон; штатная логика
+ *      отключена (testMode) на 5 мин / до ЗАВЕРШИТЬ / ухода со страницы.
  *
  * Плата:     Arduino Mega 2560 + W5500 Ethernet Shield
  * Библиотеки: LiquidCrystal_I2C, Ethernet (v2), SPI, Wire, EEPROM
@@ -35,7 +40,7 @@
 #include <LiquidCrystal_I2C.h>
 #include <EEPROM.h>
 
-const char FW_VERSION[] = "1.7";
+const char FW_VERSION[] = "2.4";
 
 // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -62,13 +67,15 @@ const uint8_t  ETH_CS_PIN = 10;
 
 // ------------------------- СЕТЬ -------------------------
 
-IPAddress FALLBACK_IP(192, 168, 0, 10);    // если нет ни EEPROM-IP, ни DHCP
+IPAddress FALLBACK_IP(192, 168, 0, 10);    // если EEPROM-IP пуст
 IPAddress FALLBACK_PEER(192, 168, 0, 11);  // пир по умолчанию
 
 const uint32_t     PEER_POLL_MS     = 200;   // опрос пира, когда он на связи
 const uint32_t     PEER_POLL_OFF_MS = 2000;  // опрос, когда пир недоступен
 const uint16_t     PEER_TIMEOUT_MS  = 400;   // таймаут соединения/ответа пира
 const int8_t       PEER_OFFLINE     = -2;
+const uint32_t     NET_LOST_MS      = 20000; // ни пира, ни клиентов → сеть?
+const uint32_t     TEST_MODE_MS     = 300000;// авто-выход из теста реле, 5 мин
 
 // Антифлуд: мин. интервал между запросами с одного IP
 const uint16_t RL_PAGE_MS = 40;
@@ -108,10 +115,12 @@ uint8_t   lastPort[BAND_COUNT];
 char      labels[BAND_COUNT][PORT_COUNT][LABEL_LEN];
 IPAddress myIP, peerIP;
 byte      mac[6];
-bool      dhcpUsed = false;
 bool      netDown  = false;      // нет линка на W5500
 uint8_t   stateVer = 0;          // версия состояния для авто-refresh страницы
 bool      lcdDirty = true;
+// Тест реле: ручной режим — штатная логика не трогает реле, авто-выход
+bool          testMode      = false;
+unsigned long testModeUntil = 0;
 
 // Антидребезг входов диапазонов
 int8_t        hwCandidate = -1;
@@ -162,7 +171,7 @@ void cfgSaveAll() {
 void cfgDefaults() {
   webBand = -1;
   for (uint8_t i = 0; i < BAND_COUNT; i++) lastPort[i] = 0;
-  myIP   = IPAddress(0, 0, 0, 0);      // 0.0.0.0 → DHCP/fallback
+  myIP   = IPAddress(0, 0, 0, 0);      // 0.0.0.0 → fallback 192.168.0.10
   peerIP = FALLBACK_PEER;
   genMac();
   memset(labels, 0, sizeof(labels));
@@ -223,6 +232,7 @@ bool bandConflict() { return (hwBand >= 0 && hwBand == peerBand); }
 
 // Применяет (band, port) к реле, если изменилось
 void syncRelays() {
+  if (testMode) return;                    // тест реле — штатная логика молчит
   int8_t nb = effBand();
   int8_t np = (nb >= 0) ? (int8_t)lastPort[nb] : -1;
   curBand = nb; curPort = np;                  // отображаемое состояние (UI/LCD)
@@ -534,11 +544,12 @@ void sendMainPage(EthernetClient &c) {
   // Футер: ссылка на настройки
   c.print(F("<div class=foot><a href='/settings'>Настройки</a></div>"));
 
-  c.print(F("<script>var S='"));
-  buildState(buf, sizeof(buf));
+  // Перезагрузка только при смене ver — сырые поля (sk) меняются каждый опрос
+  snprintf(buf, sizeof(buf), "%u", stateVer);
+  c.print(F("<script>var S="));
   c.print(buf);
-  c.print(F("';setInterval(function(){fetch('/api/state').then(function(r){"
-            "return r.text()}).then(function(t){if(t!=S)location.reload()})"
+  c.print(F(";setInterval(function(){fetch('/api/state').then(function(r){"
+            "return r.json()}).then(function(j){if(j.ver!=S)location.reload()})"
             ".catch(function(){})},1000);"
             "function edL(b,p,cur){var t=prompt('LABEL порта (лат., до 15):',cur);"
             "if(t!==null){fetch('/label?b='+b+'&p='+p+'&t='+"
@@ -574,12 +585,12 @@ void sendSettingsPage(EthernetClient &c) {
 
   char buf[96];
   IPAddress lip = Ethernet.localIP();
-  snprintf(buf, sizeof(buf), "<div>Текущий IP: <b>%u.%u.%u.%u</b>%s | v%s</div>",
-           lip[0], lip[1], lip[2], lip[3], dhcpUsed ? " (DHCP)" : "", FW_VERSION);
+  snprintf(buf, sizeof(buf), "<div>Текущий IP: <b>%u.%u.%u.%u</b> | v%s</div>",
+           lip[0], lip[1], lip[2], lip[3], FW_VERSION);
   c.print(buf);
 
   c.print(F("<form action='/setip'>Наш IP: "));
-  ipInputs(c, "a", myIP[0] ? myIP : lip);   // при DHCP показываем фактический IP
+  ipInputs(c, "a", myIP);
   c.print(F(" <button>Сохранить</button></form>"
             "<div class=note>Наш IP применится после перезагрузки</div>"
             "<form action='/setpeer'>IP второго мозга: "));
@@ -588,13 +599,15 @@ void sendSettingsPage(EthernetClient &c) {
             "<button onclick=\"testP()\">Тест связи с пиром</button>"
             "<pre id=tr></pre>"
             "<button onclick=\"if(confirm('Перезагрузить устройство?'))fetch('/reboot')\">Reboot</button>"
+            "<a href='/relaytest'><button>ТЕСТ РЕЛЕ</button></a>"
             "<div style='margin:10px'><a href='/'>← На главную</a></div>"
-            "<div class=note>Без DHCP настраивайте устройства по одному: "
-            "оба по умолчанию садятся на 192.168.0.10</div>"
+            "<div class=note>Состояние (обновляется каждые 2 с):</div>"
+            "<pre id=st style='text-align:left;font-size:12px'></pre>"
             "<script>var BN=['160M','80M','40M','20M','15M','10M'];"
             "function testP(){var el=document.getElementById('tr');"
             "el.style.color='#8f8';el.textContent='Запрос...';"
-            "fetch('/testpeer').then(function(r){return r.json()})"
+            "fetch('/testpeer').then(function(r){if(!r.ok)throw'HTTP '+r.status;"
+            "return r.json()})"
             ".then(function(j){"
             "if(j.ok){var b=(j.band>=0&&j.band<6)?(BN[j.band]):'нет (свободен)';"
             "el.style.color='#6d6';"
@@ -603,6 +616,14 @@ void sendSettingsPage(EthernetClient &c) {
             "el.textContent='НЕТ СВЯЗИ: '+j.peer+' ('+j.ms+' ms)';}})"
             ".catch(function(e){el.style.color='#d66';"
             "el.textContent='ОШИБКА: '+e;})}"
+            "function stPoll(){var el=document.getElementById('st');"
+            "fetch('/api/state').then(function(r){return r.text()})"
+            ".then(function(a){fetch('/peerstate').then(function(r){"
+            "return r.text()}).then(function(b){"
+            "el.textContent='МЫ:  '+a+'\\nПИР: '+b;})"
+            ".catch(function(){el.textContent='МЫ:  '+a;})})"
+            ".catch(function(){})}"
+            "setInterval(stPoll,2000);stPoll();"
             "</script></body></html>"));
 }
 
@@ -642,11 +663,12 @@ int8_t parseField(const char* body, const char* key) {
 }
 
 // Запрос к пиру GET /api/band. Возврат: 0..5 диапазон, -1 свободен,
-// PEER_OFFLINE — нет связи/невалидный ответ.
-int8_t fetchPeerBand() {
+// PEER_OFFLINE — нет связи/невалидный ответ. Порт пира кладёт в *pport.
+int8_t fetchPeerBand(int8_t *pport) {
   EthernetClient pc;
   pc.setConnectionTimeout(PEER_TIMEOUT_MS);
   int8_t res = PEER_OFFLINE;
+  *pport = -1;
   if (pc.connect(peerIP, 80)) {
     pc.println(F("GET /api/band HTTP/1.0"));
     pc.println(F("Connection: close"));
@@ -657,25 +679,41 @@ int8_t fetchPeerBand() {
       if (v >= -1 && v < BAND_COUNT) {
         res = (int8_t)v;
         int pp = parseField(body, "port");
-        peerPort = (pp >= -1 && pp < PORT_COUNT) ? (int8_t)pp : -1;
+        *pport = (pp >= -1 && pp < PORT_COUNT) ? (int8_t)pp : -1;
       }
     }
   }
   pc.stop();
-  if (res == PEER_OFFLINE) peerPort = -1;
   return res;
 }
 
 unsigned long lastPeerPoll = 0;
+uint8_t      peerFails = 0;        // подряд неудачных опросов — антидребезг
+// Детект потери сети (W5100 не видит PHY): последний ответ пира / клиент
+unsigned long lastPeerOk   = 0;
+unsigned long lastClient   = 0;
 void pollPeer() {
   // Пир offline → редкий опрос, чтобы не висеть 66% времени в TCP-таймауте
   uint32_t interval = (peerBand == PEER_OFFLINE) ? PEER_POLL_OFF_MS : PEER_POLL_MS;
   if (millis() - lastPeerPoll < interval) return;
   lastPeerPoll = millis();
-  int8_t oldPort = peerPort;
-  int8_t nb = fetchPeerBand();    // заодно обновляет peerPort
-  if (nb != peerBand || peerPort != oldPort) {
+  int8_t oldBand = peerBand, oldPort = peerPort;
+  int8_t pp = -1;
+  int8_t nb = fetchPeerBand(&pp);
+  if (nb == PEER_OFFLINE) {
+    if (peerBand == PEER_OFFLINE) return;   // уже offline — ничего не изменилось
+    // Одиночный сбой — обычно занятость сокетов W5100; OFFLINE только после
+    // 3 промахов подряд, иначе peer хлопает → ver++ → reload-шторм страницы
+    if (++peerFails < 3) return;
+    peerBand = PEER_OFFLINE;
+    peerPort = -1;
+  } else {
+    peerFails = 0;                          // online принимаем сразу
+    lastPeerOk = millis();                  // для детекта потери сети
     peerBand = nb;
+    peerPort = pp;
+  }
+  if (peerBand != oldBand || peerPort != oldPort) {
     stateVer++;
     lcdDirty = true;              // конфликт мог появиться/исчезнуть
   }
@@ -710,6 +748,88 @@ void testPeer(EthernetClient &c) {
              peerIP[0], peerIP[1], peerIP[2], peerIP[3]);
   }
   sendJson(c, "200 OK", out);
+}
+
+// ------------------------- ТЕСТ РЕЛЕ (/relaytest) -------------------------
+
+void enterTest() {
+  testMode = true;
+  testModeUntil = millis() + TEST_MODE_MS;
+  allRelaysOff();                  // предсказуемое состояние — всё выключено
+  lcdDirty = true;
+}
+void exitTest() {
+  testMode = false;
+  appliedBand = -2;                // форсировать resync к реальному состоянию
+  lcdDirty = true;
+}
+
+void sendRelayTestPage(EthernetClient &c) {
+  sendHead(c, "200 OK", "text/html; charset=utf-8");
+  c.print(F("<!DOCTYPE html><html><head><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width'>"
+            "<title>Тест реле</title><style>"
+            "body{background:#222;color:#eee;font-family:sans-serif;text-align:center;margin:10px}"
+            ".row{display:flex;gap:6px;justify-content:center;margin:6px 0}"
+            ".bn{width:40px;line-height:50px;font-size:12px;color:#999}"
+            "button.rel{width:60px;height:50px;border:0;border-radius:8px;cursor:pointer;"
+            "font-size:12px;background:#444;color:#ccc}"
+            "button.rel.on{background:#2a5;color:#fff}"
+            ".ctl{margin:14px 0}button.big{padding:9px 16px;font-size:15px;border:0;"
+            "border-radius:8px;cursor:pointer;background:#666;color:#fff;margin:0 5px}"
+            "#msg{color:#8f8;min-height:18px}a{color:#8af}.note{color:#aa8;font-size:13px}"
+            "</style></head><body><h3>ТЕСТ РЕЛЕ</h3>"
+            "<div class=note>Штатная логика отключена на 5 мин. Клик — щёлкнуть реле.</div>"
+            "<div class=ctl><button class=big onclick='swp()'>ПРОГОН</button>"
+            "<button class=big onclick='off24()'>ВСЕ OFF</button>"
+            "<button class=big onclick='quit()'>ЗАВЕРШИТЬ</button></div>"
+            "<div id=grid></div><div id=msg></div>"
+            "<div style='margin:12px'><a href='/settings'>← Настройки</a></div>"
+            "<script>"
+            "var BN=['160M','80M','40M','20M','15M','10M'],B=[],"
+            "g=document.getElementById('grid'),"
+            "m=document.getElementById('msg');"
+            "for(var b=0;b<6;b++){var r=document.createElement('div');r.className='row';"
+            "r.innerHTML='<div class=bn>'+BN[b]+'</div>';"
+            "for(var p=0;p<4;p++){(function(i){var t=document.createElement('button');"
+            "t.className='rel';t.innerHTML='P'+(i%4+1)+'<br>D'+(22+i);"
+            "t.onclick=function(){tgl(i)};B.push(t);r.appendChild(t)})(b*4+p)}"
+            "g.appendChild(r)}"
+            "function pt(i,o){B[i].className='rel'+(o?' on':'')}"
+            "function st(){fetch('/trelstate').then(function(r){return r.json()})"
+            ".then(function(j){if(j.ok){var q=parseInt(j.m,16);"
+            "for(var i=0;i<24;i++)pt(i,(q>>i)&1)}})}"
+            "function tgl(i){fetch('/trel?i='+i).then(function(r){return r.json()})"
+            ".then(function(j){j.ok?pt(i,j.on):m.textContent='не в тесте'})"
+            ".catch(function(){m.textContent='ERR'})}"
+            "function off24(){fetch('/trelall').then(function(){st()})}"
+            "function swp(){m.textContent='прогон...';var i=0;(function nx(){"
+            "if(i>=24){m.textContent='готово';return}"
+            "fetch('/trel?i='+i+'&v=1').then(function(){setTimeout(function(){"
+            "fetch('/trel?i='+i+'&v=0').then(function(){i++;nx()})},600)})})()}"
+            "function quit(){fetch('/tmode?on=0').then(function(){location='/settings'})}"
+            "window.addEventListener('pagehide',function(){"
+            "fetch('/tmode?on=0',{keepalive:true}).catch(function(){})});"
+            "fetch('/tmode?on=1').then(function(){st()});"
+            "</script></body></html>"));
+}
+
+// Прокси /api/state пира — браузер не может fetch в чужой origin,
+// поэтому сервер сам сходит к пиру и отдаёт тело как есть.
+void peerState(EthernetClient &c) {
+  EthernetClient pc;
+  pc.setConnectionTimeout(PEER_TIMEOUT_MS);
+  char body[160];
+  body[0] = 0;
+  if (pc.connect(peerIP, 80)) {
+    pc.println(F("GET /api/state HTTP/1.0"));
+    pc.println(F("Connection: close"));
+    pc.println();
+    readBody(pc, body, sizeof(body), 800);
+  }
+  pc.stop();
+  if (body[0] != '{') snprintf(body, sizeof(body), "{\"ok\":false}");
+  sendJson(c, "200 OK", body);
 }
 
 // ------------------------- HTTP МАРШРУТИЗАТОР -------------------------
@@ -785,6 +905,54 @@ void route(EthernetClient &c, char* path) {
     if (!rateOk(rip, RL_TEST_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return testPeer(c);
   }
+  if (strcmp(path, "/peerstate") == 0) {
+    if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    return peerState(c);
+  }
+  if (strcmp(path, "/relaytest") == 0) {
+    if (!rateOk(rip, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    return sendRelayTestPage(c);
+  }
+  if (strncmp(path, "/tmode?", 7) == 0) {
+    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (getParamInt(path, "on", 0)) enterTest(); else exitTest();
+    snprintf(buf, sizeof(buf), "{\"ok\":true,\"t\":%d}", testMode ? 1 : 0);
+    return sendJson(c, "200 OK", buf);
+  }
+  if (strncmp(path, "/trel?", 6) == 0) {
+    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    int i = getParamInt(path, "i", -1);
+    if (!testMode || i < 0 || i >= 24)
+      return sendJson(c, "200 OK", "{\"ok\":false}");
+    int v = getParamInt(path, "v", -1);
+    uint8_t pin = 22 + i;                       // реле i → D22+i, активны LOW
+    bool on = (v >= 0) ? (v == 1) : (digitalRead(pin) != LOW);
+    digitalWrite(pin, on ? LOW : HIGH);
+    testModeUntil = millis() + TEST_MODE_MS;    // активность продлевает тест
+    snprintf(buf, sizeof(buf), "{\"ok\":true,\"i\":%d,\"on\":%d}", i, on ? 1 : 0);
+    return sendJson(c, "200 OK", buf);
+  }
+  if (strcmp(path, "/trelall") == 0) {
+    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!testMode) return sendJson(c, "200 OK", "{\"ok\":false}");
+    allRelaysOff();
+    testModeUntil = millis() + TEST_MODE_MS;
+    return sendJson(c, "200 OK", "{\"ok\":true}");
+  }
+  if (strcmp(path, "/trelstate") == 0) {
+    if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    char m[7];                                  // 24 реле → 6 hex-ниббл, бит i = реле i
+    for (uint8_t i = 0; i < 24; i += 4) {
+      uint8_t nib = 0;
+      for (uint8_t k = 0; k < 4; k++)
+        if (digitalRead(22 + i + k) == LOW) nib |= (1 << k);
+      snprintf(m + i / 4, 2, "%x", nib);
+    }
+    m[6] = 0;
+    snprintf(buf, sizeof(buf), "{\"ok\":true,\"t\":%d,\"m\":\"%s\"}",
+             testMode ? 1 : 0, m);
+    return sendJson(c, "200 OK", buf);
+  }
   if (strcmp(path, "/reboot") == 0) {
     sendHead(c, "200 OK", "text/html; charset=utf-8");
     c.print(F("<meta charset=utf-8><body style='background:#222;color:#eee;"
@@ -806,6 +974,7 @@ void route(EthernetClient &c, char* path) {
 void handleHttp() {
   EthernetClient client = server.available();
   if (!client) return;
+  lastClient = millis();                    // живой входящий — сеть есть
 
   char req[160];
   uint8_t n = 0;
@@ -845,6 +1014,11 @@ void lcdDraw() {
     lcdLine(1, "NO CONTROL");
     return;
   }
+  if (testMode) {                         // ручной тест — реле под рукой
+    lcdLine(0, "RELAY TEST MODE");
+    lcdLine(1, "manual control");
+    return;
+  }
   char l1[17], l2[17];
   if (curBand >= 0) {
     if (hwBand >= 0) snprintf(l1, sizeof(l1), "BAND: %s", BAND_NAMES[curBand]);
@@ -871,13 +1045,8 @@ void lcdDraw() {
 void netInit() {
   Ethernet.init(ETH_CS_PIN);
   lcdLine(0, "NET...");
-  if (myIP[0] != 0) {
-    Ethernet.begin(mac, myIP);               // статический IP из EEPROM
-  } else {
-    lcdLine(1, "DHCP...");
-    dhcpUsed = (Ethernet.begin(mac, 5000, 2000) == 1);
-    if (!dhcpUsed) Ethernet.begin(mac, FALLBACK_IP);
-  }
+  if (myIP[0] == 0) myIP = FALLBACK_IP;      // EEPROM пуст → статика
+  Ethernet.begin(mac, myIP);                 // только статический IP
   server.begin();
 
   IPAddress lip = Ethernet.localIP();
@@ -888,6 +1057,8 @@ void netInit() {
   Serial.print(F("IP: "));
   Serial.println(lip);
   delay(2500);                               // показать IP при загрузке
+  // grace-период: не орать NO NETWORK первые NET_LOST_MS после старта
+  lastPeerOk = lastClient = millis();
 }
 
 // ------------------------- SETUP / LOOP -------------------------
@@ -951,7 +1122,6 @@ void sockJanitor() {
   if (!haveListen) server.begin();   // слушатель потерян — поднять заново
 }
 
-unsigned long lastMaintain  = 0;
 unsigned long lastLinkCheck = 0;
 unsigned long lastJanitor   = 0;
 
@@ -962,9 +1132,11 @@ void loop() {
   // Контроль линка раз в секунду: кабель вытащили → LCD + пауза опроса пира
   if (millis() - lastLinkCheck > 1000) {
     lastLinkCheck = millis();
-    // Unknown (клон-чип, VERSIONR не распознан) != «нет линка»:
-    // падение считаем только по явному LinkOFF, иначе LCD врёт при живой сети
-    bool down = (Ethernet.linkStatus() == LinkOFF);
+    // Явный LinkOFF (W5500) ИЛИ эвристика для W5100 (PHY-регистра нет):
+    // NET_LOST_MS без ответа пира и без входящего HTTP → сеть, вероятно, мертва.
+    // Ложный сбой возможен если пир долго выключен и клиентов нет — лечится само.
+    bool down = (Ethernet.linkStatus() == LinkOFF) ||
+                (millis() - max(lastPeerOk, lastClient) > NET_LOST_MS);
     if (down != netDown) {
       netDown = down;
       if (down) peerBand = PEER_OFFLINE;
@@ -978,17 +1150,10 @@ void loop() {
     sockJanitor();
   }
 
+  // Тест реле сам себя не завершит: забыли страницу → авто-выход
+  if (testMode && millis() > testModeUntil) exitTest();
+
   handleHttp();
-  if (!netDown) pollPeer();
+  pollPeer();                    // опрашиваем и при «потере» — это путь назад
   lcdDraw();
-  if (dhcpUsed && millis() - lastMaintain > 30000) {
-    lastMaintain = millis();
-    uint8_t r = Ethernet.maintain();         // продление DHCP-аренды
-    if (r == 1 || r == 3) {                  // renew/rebind fail — IP недействителен
-      netDown = true;
-      peerBand = PEER_OFFLINE;
-      lcdDirty = true;
-      stateVer++;
-    }
-  }
 }
