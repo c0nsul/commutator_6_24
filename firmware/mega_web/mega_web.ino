@@ -1,6 +1,6 @@
 /*
  * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
- * Версия: 2.4 (29.12.2026)
+ * Версия: 2.5 (29.12.2026)
  * ---------------------------------------------------------------
  * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
  * Различие — только настройки в EEPROM (страница /settings).
@@ -40,7 +40,7 @@
 #include <LiquidCrystal_I2C.h>
 #include <EEPROM.h>
 
-const char FW_VERSION[] = "2.4";
+const char FW_VERSION[] = "2.5";
 
 // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -779,7 +779,9 @@ void sendRelayTestPage(EthernetClient &c) {
             "border-radius:8px;cursor:pointer;background:#666;color:#fff;margin:0 5px}"
             "#msg{color:#8f8;min-height:18px}a{color:#8af}.note{color:#aa8;font-size:13px}"
             "</style></head><body><h3>ТЕСТ РЕЛЕ</h3>"
-            "<div class=note>Штатная логика отключена на 5 мин. Клик — щёлкнуть реле.</div>"
+            "<div class=note>Штатная логика отключена на 5 мин. "
+            "Клик — ВКЛ/ВЫКЛ и залипает (зелёный = ON, проверяйте линию). "
+            "ПРОГОН — бегущий щелчок по всем 24.</div>"
             "<div class=ctl><button class=big onclick='swp()'>ПРОГОН</button>"
             "<button class=big onclick='off24()'>ВСЕ OFF</button>"
             "<button class=big onclick='quit()'>ЗАВЕРШИТЬ</button></div>"
@@ -795,7 +797,8 @@ void sendRelayTestPage(EthernetClient &c) {
             "t.className='rel';t.innerHTML='P'+(i%4+1)+'<br>D'+(22+i);"
             "t.onclick=function(){tgl(i)};B.push(t);r.appendChild(t)})(b*4+p)}"
             "g.appendChild(r)}"
-            "function pt(i,o){B[i].className='rel'+(o?' on':'')}"
+            "function pt(i,o){B[i].className='rel'+(o?' on':'');"
+            "B[i].innerHTML='P'+(i%4+1)+'<br>'+(o?'ON D':'D')+(22+i);}"
             "function st(){fetch('/trelstate').then(function(r){return r.json()})"
             ".then(function(j){if(j.ok){var q=parseInt(j.m,16);"
             "for(var i=0;i<24;i++)pt(i,(q>>i)&1)}})}"
