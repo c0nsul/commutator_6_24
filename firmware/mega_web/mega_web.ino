@@ -1,6 +1,6 @@
   /*
   * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-  * Версия: 3.4 (29.12.2026)
+  * Версия: 4.0 (29.12.2026)
   * ---------------------------------------------------------------
   * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
   * Различие — только настройки в EEPROM (страница /settings).
@@ -42,7 +42,7 @@
   #include <LiquidCrystal_I2C.h>
   #include <EEPROM.h>
 
-  const char FW_VERSION[] = "3.4";
+  const char FW_VERSION[] = "4.0";
 
   // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -123,6 +123,9 @@
   // Тест реле: ручной режим — штатная логика не трогает реле, авто-выход
   bool          testMode      = false;
   unsigned long testModeUntil = 0;
+  // LCD sysinfo-оверлей: окно 2.5с раз в 30с (первый — через 15с)
+  unsigned long nextDbg       = 15000;
+  unsigned long dbgUntil      = 0;
 
   // Антидребезг входов диапазонов
   int8_t        hwCandidate = -1;
@@ -615,7 +618,7 @@
               "<a href='/relaytest'><button>ТЕСТ РЕЛЕ</button></a>"
               "<div style='margin:10px'><a href='/'>← На главную</a></div>"
               "<div class=note>Состояние (обновляется каждые 2 с):</div>"
-              "<pre id=st style='text-align:left;font-size:12px'></pre>"
+              "<pre id=st style='text-align:left;font-size:12px;display:inline-block'></pre>"
               "<script>var BN=['160M','80M','40M','20M','15M','10M'];"
               "function testP(){var el=document.getElementById('tr');"
               "el.style.color='#8f8';el.textContent='Запрос...';"
@@ -1051,6 +1054,19 @@
   void lcdDraw() {
     if (!lcdDirty) return;
     lcdDirty = false;
+    // Диагностический оверлей без USB: раз в 30с на 2.5с — статусы
+    // сокетов + аптайм. Мигает = loop жив. sk: 14=LISTEN 17=ESTABL
+    if (dbgUntil && millis() < dbgUntil) {
+      char d1[17], d2[17];
+      snprintf(d1, sizeof(d1), "sk:%02x%02x%02x%02x",
+               EthernetClient(0).status(), EthernetClient(1).status(),
+               EthernetClient(2).status(), EthernetClient(3).status());
+      snprintf(d2, sizeof(d2), "up:%lus pf:%u",
+               millis() / 1000, peerFails);
+      lcdLine(0, d1);
+      lcdLine(1, d2);
+      return;
+    }
     if (testMode) {                         // ручной тест — реле под рукой;
       lcdLine(0, "RELAY TEST MODE");       // потерю пира покажем во 2-й строке
       lcdLine(1, peerLost ? "PEER LOST!" : "manual control");
@@ -1133,6 +1149,10 @@
     Serial.print(F("mega_web v"));
     Serial.println(FW_VERSION);
 
+    // Таймаут I2C 10 мс + авто-ресет TWI: глитч на шине LCD не повесит
+    // loop навсегда (Wire без таймаута крутит while бесконечно — при этом
+    // ping отвечает сам W5100 и похоже на «мёртвый веб»).
+    Wire.setWireTimeout(10000, true);
     lcd.begin();
     lcd.backlight();
     // Сплэш: EW8ZO commutator / ver X.Y, пауза — успеть прочитать версию
@@ -1157,6 +1177,7 @@
   unsigned long sockSeen[MAX_SOCK_NUM];
   uint8_t       sockPrev[MAX_SOCK_NUM];
   uint8_t       noListen = 0;             // подряд проходов без LISTEN
+  unsigned long noListenSince = 0;        // когда слушатель впервые пропал
 
   void sockJanitor() {
     bool haveListen = false;
@@ -1172,12 +1193,13 @@
         W5100Class::execCmdSn(i, Sock_CLOSE);  // → CLOSED, available() переслушает
     }
     if (!haveListen) {
+      if (!noListenSince) noListenSince = millis();
       if (++noListen >= 3) {          // слушателя нет 3 прохода — ресет сети
         Ethernet.begin(mac, myIP);
         server.begin();
         noListen = 0;
       } else server.begin();          // слушатель потерян — поднять заново
-    } else noListen = 0;
+    } else { noListen = 0; noListenSince = 0; }
   }
 
   unsigned long lastLinkCheck = 0;
@@ -1208,6 +1230,16 @@
       lastJanitor = millis();
       sockJanitor();
     }
+
+    // Последний рубеж самолечения: LISTEN отсутствует >60с несмотря на
+    // janitor и ресеты сети → мягкий рестарт (jmp 0): реле сохранятся,
+    // веб оживёт сам. Железная смерть чипа — ребут раз в ~1.5 мин, не хуже.
+    if (noListenSince && millis() - noListenSince > 60000)
+      asm volatile("jmp 0");
+
+    // Sysinfo-оверлей на LCD: окно 2.5с раз в 30с, потом вернуть экран
+    if (millis() > nextDbg) { nextDbg = millis() + 30000; dbgUntil = millis() + 2500; lcdDirty = true; }
+    else if (dbgUntil && millis() > dbgUntil) { dbgUntil = 0; lcdDirty = true; }
 
     // Тест реле сам себя не завершит: забыли страницу → авто-выход
     if (testMode && millis() > testModeUntil) exitTest();
