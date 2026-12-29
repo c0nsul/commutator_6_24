@@ -1,6 +1,6 @@
   /*
   * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-  * Версия: 4.0 (29.12.2026)
+  * Версия: 4.3 (29.12.2026)
   * ---------------------------------------------------------------
   * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
   * Различие — только настройки в EEPROM (страница /settings).
@@ -42,7 +42,7 @@
   #include <LiquidCrystal_I2C.h>
   #include <EEPROM.h>
 
-  const char FW_VERSION[] = "4.0";
+  const char FW_VERSION[] = "4.3";
 
   // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -72,8 +72,10 @@
   IPAddress FALLBACK_IP(192, 168, 0, 10);    // если EEPROM-IP пуст
   IPAddress FALLBACK_PEER(192, 168, 0, 11);  // пир по умолчанию
 
-  const uint32_t     PEER_POLL_MS     = 200;   // опрос пира, когда он на связи
-  const uint32_t     PEER_POLL_OFF_MS = 2000;  // опрос, когда пир недоступен
+  // Опрос пира: было 200мс → 10 conn/с на пару — четыре сокета W5100
+  // заживались зомби быстрее, чем janitor успевал хоронить. 1с — запас ×5.
+  const uint32_t     PEER_POLL_MS     = 1000;  // опрос пира, когда он на связи
+  const uint32_t     PEER_POLL_OFF_MS = 3000;  // опрос, когда пир недоступен
   const uint16_t     PEER_TIMEOUT_MS  = 400;   // таймаут соединения/ответа пира
   const int8_t       PEER_OFFLINE     = -2;
   const uint32_t     NET_LOST_MS      = 20000; // ни пира, ни клиентов → сеть?
@@ -683,7 +685,10 @@
   // PEER_OFFLINE — нет связи/невалидный ответ. Порт пира кладёт в *pport.
   int8_t fetchPeerBand(int8_t *pport) {
     EthernetClient pc;
-    pc.setConnectionTimeout(PEER_TIMEOUT_MS);
+    // Мёртвый пир — короткие таймауты: нечего висеть 1.2с на трупе,
+    // loop остаётся отзывчивым; «проснувшегося» за 300мс по LAN поймаем.
+    bool off = (peerBand == PEER_OFFLINE);
+    pc.setConnectionTimeout(off ? 150 : PEER_TIMEOUT_MS);
     int8_t res = PEER_OFFLINE;
     *pport = -1;
     if (pc.connect(peerIP, 80)) {
@@ -691,7 +696,7 @@
       pc.println(F("Connection: close"));
       pc.println();
       char body[48];
-      if (readBody(pc, body, sizeof(body), 800)) {
+      if (readBody(pc, body, sizeof(body), off ? 300 : 800)) {
         int v = parseField(body, "band");
         if (v >= -1 && v < BAND_COUNT) {
           res = (int8_t)v;
@@ -709,8 +714,11 @@
   // Детект потери сети (W5100 не видит PHY): последний ответ пира / клиент
   unsigned long lastPeerOk   = 0;   // 0 = ни разу не отвечал → без аларма
   void pollPeer() {
-    // Пир offline → редкий опрос, чтобы не висеть 66% времени в TCP-таймауте
-    uint32_t interval = (peerBand == PEER_OFFLINE) ? PEER_POLL_OFF_MS : PEER_POLL_MS;
+    // Пир offline → редкий опрос. Фазовый сдвиг по октету нашего IP:
+    // платы, стартовавшие одновременно, не ловят deadlock в readBody —
+    // разведены фиксированно, без random (сид мог совпасть).
+    uint32_t interval = ((peerBand == PEER_OFFLINE) ? PEER_POLL_OFF_MS : PEER_POLL_MS)
+                        + (uint16_t)myIP[3] * 37 % 500;
     if (millis() - lastPeerPoll < interval) return;
     lastPeerPoll = millis();
     int8_t oldBand = peerBand, oldPort = peerPort;
@@ -864,13 +872,16 @@
     sendJson(c, "200 OK", body);
   }
 
-  // Один запрос = наш state + state пира. Иначе два запроса подряд с одного
-  // IP ловят 429 по антифлуду, да и сокетов W5100 всего 4 — бережём их.
+  // Один запрос = наш state + КЭШ пира (band/port с последнего pollPeer).
+  // Живой fetchPeerBody тут нельзя: открытая /settings добавляла бы по
+  // исходящему коннекту каждые 2с — на 4 сокетах W5100 это +50% чурна.
   void doubleState(EthernetClient &c) {
-    char ub[180], pb[200], out[384];
+    char ub[180], out[280];
     buildState(ub, sizeof(ub));
-    fetchPeerBody(pb, sizeof(pb));
-    snprintf(out, sizeof(out), "{\"us\":%s,\"peer\":%s}", ub, pb);
+    snprintf(out, sizeof(out),
+             "{\"us\":%s,\"peer\":{\"band\":%d,\"port\":%d,\"ok\":%s}}",
+             ub, peerBand, peerPort,
+             (peerBand == PEER_OFFLINE) ? "false" : "true");
     sendJson(c, "200 OK", out);
   }
 
@@ -1165,14 +1176,17 @@
     netInit();
     pollInputs();
     syncRelays();
+    // Платы стартуют синхронно от одного БП — первый опрос пира тоже
+    // разведём по фазе: чётный октет IP сразу, нечётный через ~0.7с.
+    lastPeerPoll = millis() + (uint32_t)(myIP[3] & 1) * 700;
     lcdDirty = true;
   }
 
-  // Санитар сокетов (каждые 2с). У W5100 всего 4 сокета: зомби съедают
-  // слушателя :80 → веб мёртв при живом ping. Чистим:
+  // Санитар сокетов (каждую секунду). У W5100 всего 4 сокета: зомби
+  // съедают слушателя :80 → веб мёртв при живом ping. Чистим:
   //  - полузакрытые: FIN_WAIT/CLOSING/TIME_WAIT/LAST_ACK/CLOSE_WAIT — сразу;
-  //  - залёкшие: ЛЮБОЕ состояние ≠CLOSED/LISTEN старше 8с (браузер бросил
-  //    коннект, SYN_SENT к мёртвому пиру и т.п.); живой запрос у нас ≤~1с.
+  //  - залёкшие: ЛЮБОЕ состояние ≠CLOSED/LISTEN старше 3с (браузер бросил
+  //    коннект, SYN_SENT к мёртвому пиру и т.п.); живой запрос у нас ≤~0.5с.
   // Эскалация: 3 прохода без слушателя → полный ресет Ethernet.begin.
   unsigned long sockSeen[MAX_SOCK_NUM];
   uint8_t       sockPrev[MAX_SOCK_NUM];
@@ -1189,12 +1203,12 @@
       bool deadEnd = (s == SnSR::FIN_WAIT || s == SnSR::CLOSING ||
                       s == SnSR::TIME_WAIT || s == SnSR::LAST_ACK ||
                       s == SnSR::CLOSE_WAIT);
-      if (deadEnd || millis() - sockSeen[i] > 8000)
+      if (deadEnd || millis() - sockSeen[i] > 3000)
         W5100Class::execCmdSn(i, Sock_CLOSE);  // → CLOSED, available() переслушает
     }
     if (!haveListen) {
       if (!noListenSince) noListenSince = millis();
-      if (++noListen >= 3) {          // слушателя нет 3 прохода — ресет сети
+      if (++noListen >= 10) {         // 10с без слушателя — ресет сети
         Ethernet.begin(mac, myIP);
         server.begin();
         noListen = 0;
@@ -1225,8 +1239,8 @@
     }
 
     // W5100: всего 4 аппаратных сокета — TIME_WAIT/FIN_WAIT жрут их быстро.
-    // Чистим каждые 2с, иначе «пингуется, но HTTP мёртв».
-    if (millis() - lastJanitor > 2000) {
+    // Чистим каждую секунду, иначе «пингуется, но HTTP мёртв».
+    if (millis() - lastJanitor > 1000) {
       lastJanitor = millis();
       sockJanitor();
     }
@@ -1244,7 +1258,9 @@
     // Тест реле сам себя не завершит: забыли страницу → авто-выход
     if (testMode && millis() > testModeUntil) exitTest();
 
-    handleHttp();
+    // Дренируем очередь клиентов до 4 за итерацию — пока pollPeer
+    // блокирует loop, входящие не должны копиться в очереди.
+    for (uint8_t k = 0; k < 4; k++) handleHttp();
     pollPeer();                    // опрашиваем и при «потере» — это путь назад
     lcdDraw();
   }
