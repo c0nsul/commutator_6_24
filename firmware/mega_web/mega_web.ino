@@ -1,6 +1,6 @@
 /*
  * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
- * Версия: 2.6 (29.12.2026)
+ * Версия: 3.2 (29.12.2026)
  * ---------------------------------------------------------------
  * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
  * Различие — только настройки в EEPROM (страница /settings).
@@ -30,7 +30,8 @@
  *   9. /relaytest — тест 24 реле: кнопки ON/OFF + прогон; штатная логика
  *      отключена (testMode) на 5 мин / до ЗАВЕРШИТЬ / ухода со страницы.
  *
- * Плата:     Arduino Mega 2560 + W5500 Ethernet Shield
+ * Плата:     Arduino Mega 2560 + W5100 Ethernet Shield (обе платы: hs=1)
+ *            SnSR-операции в w5100.h общие для всего семейства W5x00.
  * Библиотеки: LiquidCrystal_I2C, Ethernet (v2), SPI, Wire, EEPROM
  */
 
@@ -41,7 +42,7 @@
 #include <LiquidCrystal_I2C.h>
 #include <EEPROM.h>
 
-const char FW_VERSION[] = "2.6";
+const char FW_VERSION[] = "3.2";
 
 // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -128,8 +129,10 @@ int8_t        hwCandidate = -1;
 unsigned long hwSince     = 0;
 const uint16_t HW_STABLE_MS = 30;
 
-// Антифлуд-таблица
-struct { uint32_t ip; uint32_t ms; } rl[4];
+// Антифлуд: окно действует на (IP × класс). Иначе штатные цепочки ловили
+// 429: /set → редирект → /, /relaytest → /tmode, прогон v=0 → v=1 реле.
+struct RlSlot { uint32_t ip; uint32_t ms; };
+RlSlot rlPage[3], rlApi[3], rlSet[3], rlTst[3];
 
 // ------------------------- УТИЛИТЫ -------------------------
 
@@ -276,7 +279,7 @@ void pollInputs() {
 uint16_t doSelect(int8_t b, int8_t p) {
   int8_t band = (b >= 0) ? b : curBand;
   if (band < 0 || band >= BAND_COUNT) return 400;
-  if (p >= PORT_COUNT) return 400;
+  if (p < -1 || p >= PORT_COUNT) return 400;   // мусор в query ≠ lastPort
   if (hwBand >= 0 && band != hwBand) return 423;   // диапазон задан аппаратно
   if (hwBand < 0) return 423;                      // нет HW-сигнала — выбирать нечего
   if (band == peerBand) return 409;                // занято пиром
@@ -305,12 +308,12 @@ uint16_t doSelect(int8_t b, int8_t p) {
 
 // ------------------------- АНТИФЛУД -------------------------
 
-bool rateOk(IPAddress ip, uint16_t minMs) {
+bool rateOk(IPAddress ip, uint16_t minMs, RlSlot* rl) {
   uint32_t u   = (uint32_t)ip;
   uint32_t now = millis();
   uint8_t freeSlot = 255, oldIdx = 0;
   uint32_t oldest = 0xFFFFFFFF;
-  for (uint8_t i = 0; i < 4; i++) {
+  for (uint8_t i = 0; i < 3; i++) {
     if (rl[i].ip == u) {
       if (now - rl[i].ms < minMs) return false;
       rl[i].ms = now;
@@ -370,7 +373,7 @@ void buildState(char* b, uint8_t n) {
 // ------------------------- ПАРСИНГ ЗАПРОСА -------------------------
 
 int getParamInt(const char* q, const char* key, int def) {
-  char pat[10];
+  char pat[16];
   snprintf(pat, sizeof(pat), "%s=", key);
   const char* p = strstr(q, pat);
   if (!p) return def;
@@ -387,7 +390,7 @@ uint8_t hexVal(char c) {
 
 void getParamStr(const char* q, const char* key, char* out, uint8_t n) {
   out[0] = 0;
-  char pat[10];
+  char pat[16];
   snprintf(pat, sizeof(pat), "%s=", key);
   const char* p = strstr(q, pat);
   if (!p || (p > q && p[-1] != '?' && p[-1] != '&')) return;
@@ -457,6 +460,11 @@ void sendMainPage(EthernetClient &c) {
             "cursor:pointer;padding:4px}"
             ".foot{margin-top:14px;text-align:right}"
             "a{color:#8af;font-size:13px}"
+            // ПК: «диапазон» по центру шапки, «2 место» ниже; мобильная — как была
+            "@media(min-width:700px){"
+            ".top{position:relative}"
+            ".cur{position:absolute;left:50%;transform:translateX(-50%);top:0}"
+            ".peer{margin-top:58px}}"
             "</style></head><body>"));
 
   char buf[128];                 // UTF-8 кириллица = 2 байта/символ!
@@ -551,7 +559,7 @@ void sendMainPage(EthernetClient &c) {
   c.print(buf);
   c.print(F(";setInterval(function(){fetch('/api/state').then(function(r){"
             "return r.json()}).then(function(j){if(j.ver!=S)location.reload()})"
-            ".catch(function(){})},1000);"
+            ".catch(function(){})},3000);"
             "function edL(b,p,cur){var t=prompt('LABEL порта (лат., до 15):',cur);"
             "if(t!==null){fetch('/label?b='+b+'&p='+p+'&t='+"
             "encodeURIComponent(t.slice(0,15))).then(function(){location.reload()})}}"
@@ -616,11 +624,14 @@ void sendSettingsPage(EthernetClient &c) {
             "else{el.style.color='#d66';"
             "el.textContent='НЕТ СВЯЗИ: '+j.peer+' ('+j.ms+' ms)';}})"
             ".catch(function(e){el.style.color='#d66';"
-            "el.textContent='ОШИБКА: '+e;})}"
+            "el.textContent=(e=='HTTP 429')?'СЛИШКОМ ЧАСТО — подождите пару "
+            "секунд и нажмите ещё раз':'ОШИБКА: '+e;})}"
+            "function fmt(o){var s='';for(var k in o)s+=k+':  '+"
+            "JSON.stringify(o[k])+'\\n';return s}"
             "function stPoll(){var el=document.getElementById('st');"
             "fetch('/dstate').then(function(r){return r.json()})"
-            ".then(function(j){el.textContent='МЫ:  '+JSON.stringify(j.us)+"
-            "'\\nПИР: '+JSON.stringify(j.peer);})"
+            ".then(function(j){el.textContent='МЫ:\\n'+fmt(j.us)+"
+            "'ПИР:\\n'+(j.peer.ok===false?'OFFLINE':fmt(j.peer));})"
             ".catch(function(){})}"
             "setInterval(stPoll,2000);stPoll();"
             "</script></body></html>"));
@@ -634,7 +645,7 @@ bool readBody(EthernetClient &cl, char* buf, uint8_t n, uint16_t ms) {
   uint8_t st = 0, i = 0;
   while (millis() < dl) {
     if (!cl.connected() && !cl.available()) break;
-    if (!cl.available()) continue;
+    if (!cl.available()) { delay(1); continue; }  // не жечь шину впустую
     char ch = cl.read();
     if (st < 4) {                     // ищем конец заголовков \r\n\r\n
       if (st == 0)      st = (ch == '\r') ? 1 : 0;
@@ -650,15 +661,15 @@ bool readBody(EthernetClient &cl, char* buf, uint8_t n, uint16_t ms) {
 }
 
 // Числовое значение поля из JSON-ответа вида {"band":2,"port":1}
-int8_t parseField(const char* body, const char* key) {
-  char pat[10];
+int parseField(const char* body, const char* key) {
+  char pat[16];
   snprintf(pat, sizeof(pat), "\"%s\"", key);
   const char* p = strstr(body, pat);
   if (!p) return -3;
   p += strlen(pat);
   while (*p == ' ' || *p == '\t') p++;
   if (*p != ':') return -3;         // ключ найден, но это не пара key:value
-  return (int8_t)atoi(p + 1);
+  return atoi(p + 1);
 }
 
 // Запрос к пиру GET /api/band. Возврат: 0..5 диапазон, -1 свободен,
@@ -754,6 +765,9 @@ void enterTest() {
   testMode = true;
   testModeUntil = millis() + TEST_MODE_MS;
   allRelaysOff();                  // предсказуемое состояние — всё выключено
+  appliedBand = -1;                // иначе главная врёт: рисует «on» на
+  appliedPort = -1;                // физически выключенном порту
+  stateVer++;
   lcdDirty = true;
 }
 void exitTest() {
@@ -804,14 +818,16 @@ void sendRelayTestPage(EthernetClient &c) {
             ".then(function(j){j.ok?pt(i,j.on):m.textContent='не в тесте'})"
             ".catch(function(){m.textContent='ERR — сервер молчит'})}"
             "function off24(){fetch('/trelall').then(function(r){"
-            "if(r.ok)st();else m.textContent='HTTP '+r.status})"
+            "if(r.ok)st();else m.textContent=r.status==429?"
+            "'слишком часто, подождите':'HTTP '+r.status})"
             ".catch(function(){m.textContent='ERR — сервер молчит'})}"
             "function swp(){m.textContent='прогон...';var i=0,e=0;(function nx(){"
             "if(i>=24){m.textContent=e?('готово, сбоев '+e):'готово';return}"
             "fetch('/trel?i='+i+'&v=1').then(function(r){if(!r.ok)e++;"
             "setTimeout(function(){fetch('/trel?i='+i+'&v=0')"
-            ".then(function(){i++;nx()}).catch(function(){e++;i++;nx()})},700)})"
-            ".catch(function(){e++;i++;nx()})})()}"
+            ".then(function(){i++;setTimeout(nx,200)})"
+            ".catch(function(){e++;i++;setTimeout(nx,200)})},700)})"
+            ".catch(function(){e++;i++;setTimeout(nx,200)})})()}"
             "function quit(){fetch('/tmode?on=0').then(function(){location='/settings'})}"
             "window.addEventListener('pagehide',function(){"
             "fetch('/tmode?on=0',{keepalive:true}).catch(function(){})});"
@@ -858,22 +874,22 @@ void route(EthernetClient &c, char* path) {
   char buf[48];
 
   if (strcmp(path, "/") == 0) {
-    if (!rateOk(rip, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_PAGE_MS, rlPage)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return sendMainPage(c);
   }
   if (strncmp(path, "/api/state", 10) == 0 && (path[10] == 0 || path[10] == '?')) {
-    if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_API_MS, rlApi)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     char b[160];
     buildState(b, sizeof(b));
     return sendJson(c, "200 OK", b);
   }
   if (strncmp(path, "/api/band", 9) == 0 && (path[9] == 0 || path[9] == '?')) {
-    if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_API_MS, rlApi)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     snprintf(buf, sizeof(buf), "{\"band\":%d,\"port\":%d}", curBand, curPort);
     return sendJson(c, "200 OK", buf);
   }
   if (strncmp(path, "/set?", 5) == 0) {
-    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_SET_MS, rlSet)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     int b = getParamInt(path, "band", -1);
     int p = getParamInt(path, "port", -1);
     switch (doSelect((int8_t)b, (int8_t)p)) {
@@ -884,7 +900,7 @@ void route(EthernetClient &c, char* path) {
     }
   }
   if (strncmp(path, "/label?", 7) == 0) {
-    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_SET_MS, rlSet)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     int b = getParamInt(path, "b", -1);
     int p = getParamInt(path, "p", -1);
     if (b < 0 || b >= BAND_COUNT || p < 0 || p >= PORT_COUNT)
@@ -899,11 +915,11 @@ void route(EthernetClient &c, char* path) {
     return sendJson(c, "200 OK", "{\"ok\":true}");
   }
   if (strcmp(path, "/settings") == 0) {
-    if (!rateOk(rip, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_PAGE_MS, rlPage)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return sendSettingsPage(c);
   }
   if (strncmp(path, "/setip?", 7) == 0) {
-    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_SET_MS, rlSet)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     IPAddress nip(getParamInt(path, "a", 0), getParamInt(path, "b", 0),
                   getParamInt(path, "c", 0), getParamInt(path, "d", 0));
     if (nip[0] == 0) return sendErr(c, "400 Bad Request", "Некорректный IP");
@@ -912,7 +928,7 @@ void route(EthernetClient &c, char* path) {
     return redirect(c, "/settings");
   }
   if (strncmp(path, "/setpeer?", 9) == 0) {
-    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_SET_MS, rlSet)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     IPAddress nip(getParamInt(path, "a", 0), getParamInt(path, "b", 0),
                   getParamInt(path, "c", 0), getParamInt(path, "d", 0));
     if (nip[0] == 0) return sendErr(c, "400 Bad Request", "Некорректный IP");
@@ -921,29 +937,29 @@ void route(EthernetClient &c, char* path) {
     return redirect(c, "/settings");
   }
   if (strcmp(path, "/testpeer") == 0) {
-    if (!rateOk(rip, RL_TEST_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_TEST_MS, rlTst)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return testPeer(c);
   }
   if (strcmp(path, "/peerstate") == 0) {
-    if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_API_MS, rlApi)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return peerState(c);
   }
   if (strcmp(path, "/dstate") == 0) {
-    if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_API_MS, rlApi)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return doubleState(c);
   }
   if (strcmp(path, "/relaytest") == 0) {
-    if (!rateOk(rip, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_PAGE_MS, rlPage)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return sendRelayTestPage(c);
   }
   if (strncmp(path, "/tmode?", 7) == 0) {
-    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_SET_MS, rlSet)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     if (getParamInt(path, "on", 0)) enterTest(); else exitTest();
     snprintf(buf, sizeof(buf), "{\"ok\":true,\"t\":%d}", testMode ? 1 : 0);
     return sendJson(c, "200 OK", buf);
   }
   if (strncmp(path, "/trel?", 6) == 0) {
-    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_SET_MS, rlSet)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     int i = getParamInt(path, "i", -1);
     if (!testMode || i < 0 || i >= 24)
       return sendJson(c, "200 OK", "{\"ok\":false}");
@@ -956,14 +972,14 @@ void route(EthernetClient &c, char* path) {
     return sendJson(c, "200 OK", buf);
   }
   if (strcmp(path, "/trelall") == 0) {
-    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_SET_MS, rlSet)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     if (!testMode) return sendJson(c, "200 OK", "{\"ok\":false}");
     allRelaysOff();
     testModeUntil = millis() + TEST_MODE_MS;
     return sendJson(c, "200 OK", "{\"ok\":true}");
   }
   if (strcmp(path, "/trelstate") == 0) {
-    if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_API_MS, rlApi)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     char m[7];                                  // 24 реле → 6 hex-ниббл, бит i = реле i
     for (uint8_t i = 0; i < 24; i += 4) {
       uint8_t nib = 0;
@@ -1031,17 +1047,17 @@ void handleHttp() {
 void lcdDraw() {
   if (!lcdDirty) return;
   lcdDirty = false;
+  if (testMode) {                         // ручной тест — реле под рукой;
+    lcdLine(0, "RELAY TEST MODE");       // потерю пира покажем во 2-й строке
+    lcdLine(1, peerLost ? "PEER LOST!" : "manual control");
+    return;
+  }
   if (peerLost) {                         // пир отвечал и пропал
     lcdLine(0, "PEER LOST!");
     lcdLine(1, "CHECK LAN/PEER");
     return;
   }
-  if (testMode) {                         // ручной тест — реле под рукой
-    lcdLine(0, "RELAY TEST MODE");
-    lcdLine(1, "manual control");
-    return;
-  }
-  char l1[17], l2[17];
+  char l1[20], l2[20];                    // "IP:192.168.100.200" = 18+1
   if (curBand >= 0) {
     if (hwBand >= 0) snprintf(l1, sizeof(l1), "BAND: %s", BAND_NAMES[curBand]);
     else             snprintf(l1, sizeof(l1), "BAND:%s WEB", BAND_NAMES[curBand]);
@@ -1128,20 +1144,36 @@ void setup() {
   lcdDirty = true;
 }
 
-// Санитар сокетов: клиент, пропавший без FIN (таймаут браузера и т.п.),
-// оставляет сокет навсегда в FIN_WAIT/LAST_ACK/TIME_WAIT/CLOSING — у W5100
-// их всего 4: зомби съедают слушателя :80 → веб мёртв при живом ping.
+// Санитар сокетов (каждые 2с). У W5100 всего 4 сокета: зомби съедают
+// слушателя :80 → веб мёртв при живом ping. Чистим:
+//  - полузакрытые: FIN_WAIT/CLOSING/TIME_WAIT/LAST_ACK/CLOSE_WAIT — сразу;
+//  - залёкшие: ЛЮБОЕ состояние ≠CLOSED/LISTEN старше 8с (браузер бросил
+//    коннект, SYN_SENT к мёртвому пиру и т.п.); живой запрос у нас ≤~1с.
+// Эскалация: 3 прохода без слушателя → полный ресет Ethernet.begin.
+unsigned long sockSeen[MAX_SOCK_NUM];
+uint8_t       sockPrev[MAX_SOCK_NUM];
+uint8_t       noListen = 0;             // подряд проходов без LISTEN
+
 void sockJanitor() {
   bool haveListen = false;
   for (uint8_t i = 0; i < MAX_SOCK_NUM; i++) {
     uint8_t s = EthernetClient(i).status();   // SnSR через friend-доступ клиента
+    if (s != sockPrev[i]) { sockPrev[i] = s; sockSeen[i] = millis(); }
     if (s == SnSR::LISTEN) { haveListen = true; continue; }
-    if (s == SnSR::FIN_WAIT || s == SnSR::CLOSING ||
-        s == SnSR::TIME_WAIT || s == SnSR::LAST_ACK) {
-      W5100Class::execCmdSn(i, Sock_CLOSE);  // зомби → CLOSED, available() переслушает
-    }
+    if (s == SnSR::CLOSED) continue;
+    bool deadEnd = (s == SnSR::FIN_WAIT || s == SnSR::CLOSING ||
+                    s == SnSR::TIME_WAIT || s == SnSR::LAST_ACK ||
+                    s == SnSR::CLOSE_WAIT);
+    if (deadEnd || millis() - sockSeen[i] > 8000)
+      W5100Class::execCmdSn(i, Sock_CLOSE);  // → CLOSED, available() переслушает
   }
-  if (!haveListen) server.begin();   // слушатель потерян — поднять заново
+  if (!haveListen) {
+    if (++noListen >= 3) {          // слушателя нет 3 прохода — ресет сети
+      Ethernet.begin(mac, myIP);
+      server.begin();
+      noListen = 0;
+    } else server.begin();          // слушатель потерян — поднять заново
+  } else noListen = 0;
 }
 
 unsigned long lastLinkCheck = 0;
