@@ -5,7 +5,7 @@
 - `mega_web`: менять `FW_VERSION` (одно место) + строку `Версия:` в шапке файла.
   Версия выводится: LCD при загрузке, `/`, `/settings`, `/api/state` (`"fw"`), Serial.
 - `mega_test`: строка версии в шапке + текст `mega 6x24 vX.Y` на LCD.
-- Текущие версии: mega_web **v0.8**, mega_test **v0.2**.
+- Текущие версии: mega_web **v1.6**, mega_test **v0.3**.
 
 ## Проверка компиляции без Arduino IDE
 ```bash
@@ -29,4 +29,11 @@ GCC=$A15/packages/arduino/tools/avr-gcc/7.3.0-atmel3.6.1-arduino7/bin
   закомментирован — не раскомментировать без аппаратных средств.
 - Не использовать WDT для ребута — риск boot-loop на старом бутлоадере Mega
   (используется `asm jmp 0`).
+- Плата — комбо Mega+ESP8266 с CH340: USB коммутируется DIP-блоком на 8
+  переключателей (заклеен каптоновым скотчем — сначала снять). Для заливки
+  ATmega2560: только **DIP 3,4 = ON** (USB->MCU), остальные OFF. Иначе
+  avrdude даёт `stk500v2_getsync() timeout` на живом COM-порту.
+- Плата Б: Ethernet-шилд определяется как **W5100** (`hs=1` в /api/state) —
+  у него нет PHY-регистра, `linkStatus()` всегда Unknown, `netDown` не
+  срабатывает. Падение считаем только по явному `LinkOFF` — не «≠LinkON».
 - Документация прошивки: `firmware/mega_web/MANUAL.md`, спека: `SPEC.md`.

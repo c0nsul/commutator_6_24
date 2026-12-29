@@ -1,5 +1,5 @@
 /*
- * mega_test.ino — тестовая прошивка блока «Мозги» (коммутатор 6×24) v0.2
+ * mega_test.ino — тестовая прошивка блока «Мозги» (коммутатор 6×24) v0.3
  * ---------------------------------------------------------------
  * Назначение: первичная проверка железа
  *   1. LCD 1602 I2C (0x27, D20/D21)      — вывод "TEST"
@@ -135,10 +135,10 @@ void setup() {
   Serial.println(F("mega_test start"));
 
   // --- LCD ---
-  lcd.init();
+  lcd.begin();
   lcd.backlight();
   lcdLine(0, "TEST");
-  lcdLine(1, "mega 6x24 v0.2");
+  lcdLine(1, "mega 6x24 v0.3");
   delay(1200);
 
   // --- Ethernet W5500 ---
