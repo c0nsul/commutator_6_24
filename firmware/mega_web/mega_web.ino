@@ -1,6 +1,6 @@
 /*
  * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
- * Версия: 2.5 (29.12.2026)
+ * Версия: 2.6 (29.12.2026)
  * ---------------------------------------------------------------
  * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
  * Различие — только настройки в EEPROM (страница /settings).
@@ -20,12 +20,13 @@
  *   4. API: /api/band, /api/state — антифлуд по IP (429).
  *   5. /settings — смена нашего IP (EEPROM+reboot), IP пира (сразу),
  *      тест связи с пиром, Reboot (watchdog), живой JSON наш+пир
- *      (пир проксируется сервером через /peerstate — CORS не нужен).
+ *      (один запрос /dstate — пир проксируется сервером).
  *   6. LCD 1602: строка1 "BAND: xxM", строка2 "PORT n" или лейбл.
  *   7. Сеть: только статика — IP из EEPROM → fallback 192.168.0.10.
  *      MAC генерируется при 1-м старте и хранится в EEPROM.
- *   8. Потеря сети: W5100 не видит PHY-линк → эвристика: >20с без ответа
- *      пира и без входящего HTTP → LCD NO NETWORK. Лечится само.
+ *   8. Потеря пира/сети: у W5100 нет PHY-линка → детект: пир отвечал,
+ *      а потом молчит >20с → LCD PEER LOST. Само лечится при возврате.
+ *      (Входящий HTTP не считается: своя же страница бы глушила детект.)
  *   9. /relaytest — тест 24 реле: кнопки ON/OFF + прогон; штатная логика
  *      отключена (testMode) на 5 мин / до ЗАВЕРШИТЬ / ухода со страницы.
  *
@@ -40,7 +41,7 @@
 #include <LiquidCrystal_I2C.h>
 #include <EEPROM.h>
 
-const char FW_VERSION[] = "2.5";
+const char FW_VERSION[] = "2.6";
 
 // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -81,7 +82,7 @@ const uint32_t     TEST_MODE_MS     = 300000;// авто-выход из тес�
 const uint16_t RL_PAGE_MS = 40;
 const uint16_t RL_API_MS  = 80;
 const uint16_t RL_SET_MS  = 150;
-const uint16_t RL_TEST_MS = 1000;
+const uint16_t RL_TEST_MS = 400;
 
 // ------------------------- EEPROM -------------------------
 // 0-1 magic 0xC6,0x24 | 2 ver | 3 webBand | 4-9 lastPort[6] |
@@ -115,7 +116,7 @@ uint8_t   lastPort[BAND_COUNT];
 char      labels[BAND_COUNT][PORT_COUNT][LABEL_LEN];
 IPAddress myIP, peerIP;
 byte      mac[6];
-bool      netDown  = false;      // нет линка на W5500
+bool      peerLost = false;      // пир отвечал и пропал — W5100 без PHY
 uint8_t   stateVer = 0;          // версия состояния для авто-refresh страницы
 bool      lcdDirty = true;
 // Тест реле: ручной режим — штатная логика не трогает реле, авто-выход
@@ -362,7 +363,7 @@ void buildState(char* b, uint8_t n) {
     snprintf(sk + 2 * i, 3, "%02x", EthernetClient(i).status());
   snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"hw\":%d,\"net\":%d,\"ls\":%d,\"hs\":%d,\"sk\":\"%s\",\"ver\":%u,\"fw\":\"%s\"}",
            curBand, curPort, peerBand, peerPort, hwBand >= 0 ? 1 : 0,
-           netDown ? 0 : 1, Ethernet.linkStatus(), Ethernet.hardwareStatus(),
+           peerLost ? 0 : 1, Ethernet.linkStatus(), Ethernet.hardwareStatus(),
            sk, stateVer, FW_VERSION);
 }
 
@@ -617,11 +618,9 @@ void sendSettingsPage(EthernetClient &c) {
             ".catch(function(e){el.style.color='#d66';"
             "el.textContent='ОШИБКА: '+e;})}"
             "function stPoll(){var el=document.getElementById('st');"
-            "fetch('/api/state').then(function(r){return r.text()})"
-            ".then(function(a){fetch('/peerstate').then(function(r){"
-            "return r.text()}).then(function(b){"
-            "el.textContent='МЫ:  '+a+'\\nПИР: '+b;})"
-            ".catch(function(){el.textContent='МЫ:  '+a;})})"
+            "fetch('/dstate').then(function(r){return r.json()})"
+            ".then(function(j){el.textContent='МЫ:  '+JSON.stringify(j.us)+"
+            "'\\nПИР: '+JSON.stringify(j.peer);})"
             ".catch(function(){})}"
             "setInterval(stPoll,2000);stPoll();"
             "</script></body></html>"));
@@ -690,8 +689,7 @@ int8_t fetchPeerBand(int8_t *pport) {
 unsigned long lastPeerPoll = 0;
 uint8_t      peerFails = 0;        // подряд неудачных опросов — антидребезг
 // Детект потери сети (W5100 не видит PHY): последний ответ пира / клиент
-unsigned long lastPeerOk   = 0;
-unsigned long lastClient   = 0;
+unsigned long lastPeerOk   = 0;   // 0 = ни разу не отвечал → без аларма
 void pollPeer() {
   // Пир offline → редкий опрос, чтобы не висеть 66% времени в TCP-таймауте
   uint32_t interval = (peerBand == PEER_OFFLINE) ? PEER_POLL_OFF_MS : PEER_POLL_MS;
@@ -804,12 +802,16 @@ void sendRelayTestPage(EthernetClient &c) {
             "for(var i=0;i<24;i++)pt(i,(q>>i)&1)}})}"
             "function tgl(i){fetch('/trel?i='+i).then(function(r){return r.json()})"
             ".then(function(j){j.ok?pt(i,j.on):m.textContent='не в тесте'})"
-            ".catch(function(){m.textContent='ERR'})}"
-            "function off24(){fetch('/trelall').then(function(){st()})}"
-            "function swp(){m.textContent='прогон...';var i=0;(function nx(){"
-            "if(i>=24){m.textContent='готово';return}"
-            "fetch('/trel?i='+i+'&v=1').then(function(){setTimeout(function(){"
-            "fetch('/trel?i='+i+'&v=0').then(function(){i++;nx()})},600)})})()}"
+            ".catch(function(){m.textContent='ERR — сервер молчит'})}"
+            "function off24(){fetch('/trelall').then(function(r){"
+            "if(r.ok)st();else m.textContent='HTTP '+r.status})"
+            ".catch(function(){m.textContent='ERR — сервер молчит'})}"
+            "function swp(){m.textContent='прогон...';var i=0,e=0;(function nx(){"
+            "if(i>=24){m.textContent=e?('готово, сбоев '+e):'готово';return}"
+            "fetch('/trel?i='+i+'&v=1').then(function(r){if(!r.ok)e++;"
+            "setTimeout(function(){fetch('/trel?i='+i+'&v=0')"
+            ".then(function(){i++;nx()}).catch(function(){e++;i++;nx()})},700)})"
+            ".catch(function(){e++;i++;nx()})})()}"
             "function quit(){fetch('/tmode?on=0').then(function(){location='/settings'})}"
             "window.addEventListener('pagehide',function(){"
             "fetch('/tmode?on=0',{keepalive:true}).catch(function(){})});"
@@ -817,22 +819,36 @@ void sendRelayTestPage(EthernetClient &c) {
             "</script></body></html>"));
 }
 
-// Прокси /api/state пира — браузер не может fetch в чужой origin,
-// поэтому сервер сам сходит к пиру и отдаёт тело как есть.
-void peerState(EthernetClient &c) {
+// Тело /api/state пира в buf (или {"ok":false}). Браузер не может fetch
+// в чужой origin — сервер ходит сам.
+void fetchPeerBody(char* body, uint8_t n) {
+  body[0] = 0;
   EthernetClient pc;
   pc.setConnectionTimeout(PEER_TIMEOUT_MS);
-  char body[160];
-  body[0] = 0;
   if (pc.connect(peerIP, 80)) {
     pc.println(F("GET /api/state HTTP/1.0"));
     pc.println(F("Connection: close"));
     pc.println();
-    readBody(pc, body, sizeof(body), 800);
+    readBody(pc, body, n, 800);
   }
   pc.stop();
-  if (body[0] != '{') snprintf(body, sizeof(body), "{\"ok\":false}");
+  if (body[0] != '{') snprintf(body, n, "{\"ok\":false}");
+}
+
+void peerState(EthernetClient &c) {
+  char body[200];
+  fetchPeerBody(body, sizeof(body));
   sendJson(c, "200 OK", body);
+}
+
+// Один запрос = наш state + state пира. Иначе два запроса подряд с одного
+// IP ловят 429 по антифлуду, да и сокетов W5100 всего 4 — бережём их.
+void doubleState(EthernetClient &c) {
+  char ub[180], pb[200], out[384];
+  buildState(ub, sizeof(ub));
+  fetchPeerBody(pb, sizeof(pb));
+  snprintf(out, sizeof(out), "{\"us\":%s,\"peer\":%s}", ub, pb);
+  sendJson(c, "200 OK", out);
 }
 
 // ------------------------- HTTP МАРШРУТИЗАТОР -------------------------
@@ -912,6 +928,10 @@ void route(EthernetClient &c, char* path) {
     if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return peerState(c);
   }
+  if (strcmp(path, "/dstate") == 0) {
+    if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    return doubleState(c);
+  }
   if (strcmp(path, "/relaytest") == 0) {
     if (!rateOk(rip, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return sendRelayTestPage(c);
@@ -977,7 +997,6 @@ void route(EthernetClient &c, char* path) {
 void handleHttp() {
   EthernetClient client = server.available();
   if (!client) return;
-  lastClient = millis();                    // живой входящий — сеть есть
 
   char req[160];
   uint8_t n = 0;
@@ -1012,9 +1031,9 @@ void handleHttp() {
 void lcdDraw() {
   if (!lcdDirty) return;
   lcdDirty = false;
-  if (netDown) {                          // нет линка — контроль потерян
-    lcdLine(0, "NO NETWORK!");
-    lcdLine(1, "NO CONTROL");
+  if (peerLost) {                         // пир отвечал и пропал
+    lcdLine(0, "PEER LOST!");
+    lcdLine(1, "CHECK LAN/PEER");
     return;
   }
   if (testMode) {                         // ручной тест — реле под рукой
@@ -1060,8 +1079,8 @@ void netInit() {
   Serial.print(F("IP: "));
   Serial.println(lip);
   delay(2500);                               // показать IP при загрузке
-  // grace-период: не орать NO NETWORK первые NET_LOST_MS после старта
-  lastPeerOk = lastClient = millis();
+  // lastPeerOk=0 → без аларма, пока пир ни разу не ответил (соло-режим).
+  // Ответил и пропал >NET_LOST_MS → PEER LOST на LCD.
 }
 
 // ------------------------- SETUP / LOOP -------------------------
@@ -1132,23 +1151,24 @@ void loop() {
   pollInputs();
   syncRelays();                    // ловит и peer-события (конфликт вкл/выкл)
 
-  // Контроль линка раз в секунду: кабель вытащили → LCD + пауза опроса пира
+  // Детект связи раз в секунду. У W5100 нет PHY-регистра; входящий HTTP
+  // не доказательство — своя же открытая страница глушила бы детект.
+  // Честный признак: пир ОТВЕЧАЛ (lastPeerOk>0), а теперь молчит >20с
+  // → наш кабель выдернут или пир умер → LCD PEER LOST. Лечится само.
   if (millis() - lastLinkCheck > 1000) {
     lastLinkCheck = millis();
-    // Явный LinkOFF (W5500) ИЛИ эвристика для W5100 (PHY-регистра нет):
-    // NET_LOST_MS без ответа пира и без входящего HTTP → сеть, вероятно, мертва.
-    // Ложный сбой возможен если пир долго выключен и клиентов нет — лечится само.
-    bool down = (Ethernet.linkStatus() == LinkOFF) ||
-                (millis() - max(lastPeerOk, lastClient) > NET_LOST_MS);
-    if (down != netDown) {
-      netDown = down;
+    bool down = (lastPeerOk != 0) && (millis() - lastPeerOk > NET_LOST_MS);
+    if (down != peerLost) {
+      peerLost = down;
       if (down) peerBand = PEER_OFFLINE;
       lcdDirty = true;
       stateVer++;
     }
   }
 
-  if (millis() - lastJanitor > 10000) {
+  // W5100: всего 4 аппаратных сокета — TIME_WAIT/FIN_WAIT жрут их быстро.
+  // Чистим каждые 2с, иначе «пингуется, но HTTP мёртв».
+  if (millis() - lastJanitor > 2000) {
     lastJanitor = millis();
     sockJanitor();
   }
