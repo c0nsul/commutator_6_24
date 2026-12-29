@@ -1,6 +1,6 @@
 /*
  * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
- * Версия: 3.2 (29.12.2026)
+ * Версия: 3.3 (29.12.2026)
  * ---------------------------------------------------------------
  * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
  * Различие — только настройки в EEPROM (страница /settings).
@@ -42,7 +42,7 @@
 #include <LiquidCrystal_I2C.h>
 #include <EEPROM.h>
 
-const char FW_VERSION[] = "3.2";
+const char FW_VERSION[] = "3.3";
 
 // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -308,7 +308,13 @@ uint16_t doSelect(int8_t b, int8_t p) {
 
 // ------------------------- АНТИФЛУД -------------------------
 
-bool rateOk(IPAddress ip, uint16_t minMs, RlSlot* rl) {
+// minMs заодно выбирает класс-таблицу (значения RL_*_MS уникальны).
+// Кастомный тип в сигнатуре нельзя: Arduino IDE ставит автопрототипы
+// выше объявления struct → 'RlSlot has not been declared'.
+bool rateOk(IPAddress ip, uint16_t minMs) {
+  RlSlot* rl = (minMs == RL_PAGE_MS) ? rlPage :
+               (minMs == RL_API_MS)  ? rlApi  :
+               (minMs == RL_TEST_MS) ? rlTst  : rlSet;
   uint32_t u   = (uint32_t)ip;
   uint32_t now = millis();
   uint8_t freeSlot = 255, oldIdx = 0;
@@ -874,22 +880,22 @@ void route(EthernetClient &c, char* path) {
   char buf[48];
 
   if (strcmp(path, "/") == 0) {
-    if (!rateOk(rip, RL_PAGE_MS, rlPage)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return sendMainPage(c);
   }
   if (strncmp(path, "/api/state", 10) == 0 && (path[10] == 0 || path[10] == '?')) {
-    if (!rateOk(rip, RL_API_MS, rlApi)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     char b[160];
     buildState(b, sizeof(b));
     return sendJson(c, "200 OK", b);
   }
   if (strncmp(path, "/api/band", 9) == 0 && (path[9] == 0 || path[9] == '?')) {
-    if (!rateOk(rip, RL_API_MS, rlApi)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     snprintf(buf, sizeof(buf), "{\"band\":%d,\"port\":%d}", curBand, curPort);
     return sendJson(c, "200 OK", buf);
   }
   if (strncmp(path, "/set?", 5) == 0) {
-    if (!rateOk(rip, RL_SET_MS, rlSet)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     int b = getParamInt(path, "band", -1);
     int p = getParamInt(path, "port", -1);
     switch (doSelect((int8_t)b, (int8_t)p)) {
@@ -900,7 +906,7 @@ void route(EthernetClient &c, char* path) {
     }
   }
   if (strncmp(path, "/label?", 7) == 0) {
-    if (!rateOk(rip, RL_SET_MS, rlSet)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     int b = getParamInt(path, "b", -1);
     int p = getParamInt(path, "p", -1);
     if (b < 0 || b >= BAND_COUNT || p < 0 || p >= PORT_COUNT)
@@ -915,11 +921,11 @@ void route(EthernetClient &c, char* path) {
     return sendJson(c, "200 OK", "{\"ok\":true}");
   }
   if (strcmp(path, "/settings") == 0) {
-    if (!rateOk(rip, RL_PAGE_MS, rlPage)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return sendSettingsPage(c);
   }
   if (strncmp(path, "/setip?", 7) == 0) {
-    if (!rateOk(rip, RL_SET_MS, rlSet)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     IPAddress nip(getParamInt(path, "a", 0), getParamInt(path, "b", 0),
                   getParamInt(path, "c", 0), getParamInt(path, "d", 0));
     if (nip[0] == 0) return sendErr(c, "400 Bad Request", "Некорректный IP");
@@ -928,7 +934,7 @@ void route(EthernetClient &c, char* path) {
     return redirect(c, "/settings");
   }
   if (strncmp(path, "/setpeer?", 9) == 0) {
-    if (!rateOk(rip, RL_SET_MS, rlSet)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     IPAddress nip(getParamInt(path, "a", 0), getParamInt(path, "b", 0),
                   getParamInt(path, "c", 0), getParamInt(path, "d", 0));
     if (nip[0] == 0) return sendErr(c, "400 Bad Request", "Некорректный IP");
@@ -937,29 +943,29 @@ void route(EthernetClient &c, char* path) {
     return redirect(c, "/settings");
   }
   if (strcmp(path, "/testpeer") == 0) {
-    if (!rateOk(rip, RL_TEST_MS, rlTst)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_TEST_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return testPeer(c);
   }
   if (strcmp(path, "/peerstate") == 0) {
-    if (!rateOk(rip, RL_API_MS, rlApi)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return peerState(c);
   }
   if (strcmp(path, "/dstate") == 0) {
-    if (!rateOk(rip, RL_API_MS, rlApi)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return doubleState(c);
   }
   if (strcmp(path, "/relaytest") == 0) {
-    if (!rateOk(rip, RL_PAGE_MS, rlPage)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     return sendRelayTestPage(c);
   }
   if (strncmp(path, "/tmode?", 7) == 0) {
-    if (!rateOk(rip, RL_SET_MS, rlSet)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     if (getParamInt(path, "on", 0)) enterTest(); else exitTest();
     snprintf(buf, sizeof(buf), "{\"ok\":true,\"t\":%d}", testMode ? 1 : 0);
     return sendJson(c, "200 OK", buf);
   }
   if (strncmp(path, "/trel?", 6) == 0) {
-    if (!rateOk(rip, RL_SET_MS, rlSet)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     int i = getParamInt(path, "i", -1);
     if (!testMode || i < 0 || i >= 24)
       return sendJson(c, "200 OK", "{\"ok\":false}");
@@ -972,14 +978,14 @@ void route(EthernetClient &c, char* path) {
     return sendJson(c, "200 OK", buf);
   }
   if (strcmp(path, "/trelall") == 0) {
-    if (!rateOk(rip, RL_SET_MS, rlSet)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     if (!testMode) return sendJson(c, "200 OK", "{\"ok\":false}");
     allRelaysOff();
     testModeUntil = millis() + TEST_MODE_MS;
     return sendJson(c, "200 OK", "{\"ok\":true}");
   }
   if (strcmp(path, "/trelstate") == 0) {
-    if (!rateOk(rip, RL_API_MS, rlApi)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+    if (!rateOk(rip, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
     char m[7];                                  // 24 реле → 6 hex-ниббл, бит i = реле i
     for (uint8_t i = 0; i < 24; i += 4) {
       uint8_t nib = 0;
