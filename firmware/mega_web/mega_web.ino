@@ -1,6 +1,6 @@
   /*
   * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-  * Версия: 4.6 (30.12.2026)
+  * Версия: 5.0 (30.12.2026)
   * ---------------------------------------------------------------
   * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
   * Различие — только настройки в EEPROM (страница /settings).
@@ -44,7 +44,7 @@
   #include <EEPROM.h>
   #include <avr/wdt.h>
 
-  const char FW_VERSION[] = "4.6";
+  const char FW_VERSION[] = "5.0";
 
   // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -53,18 +53,30 @@
   const char*    BAND_NAMES[6] = {"160M", "80M", "40M", "20M", "15M", "10M"};
   const uint8_t  BAND_COUNT    = 6;
   const uint8_t  PORT_COUNT    = 4;
+  const uint8_t  BANK_COUNT    = 8;
   // Порядок колонок на странице: 10,15,20,40,80,160
   const uint8_t  BAND_UI_ORDER[6] = {5, 4, 3, 2, 1, 0};
 
-  // Реле D22–D45 (активный LOW): пин = 22 + band*4 + port
+  // БАНКИ РЕЛЕ: из общего пула 32 каналов на диапазон выделено по 4.
+  // Номер реле = номер канала 16-канальных плат №1/№2 (активный LOW).
+  // При смене разводки правится ТОЛЬКО эта таблица.
+  const uint8_t RELAY_MAP[BAND_COUNT][PORT_COUNT] = {
+    // пины    реле    диапазон
+    {22, 23, 24, 25},   //  1–4   160м
+    {26, 27, 28, 29},   //  5–8   80м
+    {30, 31, 32, 33},   //  9–12  40м
+    {34, 35, 36, 37},   // 13–16  20м
+    {38, 39, 40, 41},   // 17–20  15м
+    {42, 43, 44, 45},   // 21–24  10м
+  };
+  // Банк внешних пинов: реле 25–32 (плата №2, каналы 9–16) — резерв
+  const uint8_t BANK_MAP[BANK_COUNT] = {A0, A1, A2, A3, A4, A5, A6, A7};
+
   inline uint8_t relayPin(uint8_t band, uint8_t port) {
-    return 22 + band * PORT_COUNT + port;
+    return RELAY_MAP[band][port];
   }
   const uint8_t  RELAY_FIRST = 22;       // D22 = 160м порт A
   const uint8_t  RELAY_LAST  = 45;       // D45 = 10м порт D
-  // Банк внешних пинов A0–A7 (плата №2 кан. 9–16) — резерв, держим выкл.
-  const uint8_t  BANK_PIN_START = A0;
-  const uint8_t  BANK_COUNT     = 8;
 
   const uint8_t  LCD_ADDR   = 0x27;
   const uint8_t  ETH_CS_PIN = 10;
@@ -287,6 +299,7 @@
 
   void allRelaysOff() {
     for (uint8_t p = RELAY_FIRST; p <= RELAY_LAST; p++) digitalWrite(p, HIGH);
+    for (uint8_t i = 0; i < BANK_COUNT; i++) digitalWrite(BANK_MAP[i], HIGH);
   }
 
   // Диапазон задаётся ТОЛЬКО аппаратно (A8–A13). Веб-выбор отключён:
@@ -841,27 +854,32 @@
               "</style></head><body><h3>ТЕСТ РЕЛЕ</h3>"
               "<div class=note>Штатная логика отключена на 5 мин. "
               "Клик — ВКЛ/ВЫКЛ и залипает (зелёный = ON, проверяйте линию). "
-              "ПРОГОН — бегущий щелчок по всем 24.</div>"
+              "ПРОГОН — бегущий щелчок по всем 32; &#9654; — по строке.</div>"
               "<div class=ctl><button class=big onclick='swp()'>ПРОГОН</button>"
               "<button class=big onclick='off24()'>ВСЕ OFF</button>"
               "<button class=big onclick='quit()'>ЗАВЕРШИТЬ</button></div>"
               "<div id=grid></div><div id=msg></div>"
               "<div style='margin:12px'><a href='/settings'>← Настройки</a></div>"
               "<script>"
-              "var BN=['160M','80M','40M','20M','15M','10M'],B=[],"
+              "var BN=['160M','80M','40M','20M','15M','10M','BANK'],B=[],"
               "g=document.getElementById('grid'),"
-              "m=document.getElementById('msg');"
-              "for(var b=0;b<6;b++){var r=document.createElement('div');r.className='row';"
+              "m=document.getElementById('msg'),busy=0;"
+              "for(var b=0;b<7;b++){var n=b<6?4:8,r=document.createElement('div');"
+              "r.className='row';"
               "r.innerHTML='<div class=bn>'+BN[b]+'</div>';"
-              "for(var p=0;p<4;p++){(function(i){var t=document.createElement('button');"
-              "t.className='rel';t.innerHTML='P'+(i%4+1)+'<br>D'+(22+i);"
-              "t.onclick=function(){tgl(i)};B.push(t);r.appendChild(t)})(b*4+p)}"
-              "g.appendChild(r)}"
+              "for(var p=0;p<n;p++){(function(i){var t=document.createElement('button');"
+              "t.className='rel';t.innerHTML=nm(i)+'<br>#'+(i+1);"
+              "t.onclick=function(){tgl(i)};B.push(t);r.appendChild(t)})(b<6?b*4+p:24+p)}"
+              "var sw=document.createElement('button');sw.className='rel';"
+              "sw.innerHTML='&#9654;';sw.onclick=(function(s,c){"
+              "return function(){swpR(s,c)}})(b<6?b*4:24,n);"
+              "r.appendChild(sw);g.appendChild(r)}"
+              "function nm(i){return i<24?'P'+(i%4+1):'B'+(i-23)}"
               "function pt(i,o){B[i].className='rel'+(o?' on':'');"
-              "B[i].innerHTML='P'+(i%4+1)+'<br>'+(o?'ON D':'D')+(22+i);}"
+              "B[i].innerHTML=nm(i)+'<br>'+(o?'ON #':'#')+(i+1);}"
               "function st(){fetch('/trelstate').then(function(r){return r.json()})"
               ".then(function(j){if(j.ok){var q=parseInt(j.m,16);"
-              "for(var i=0;i<24;i++)pt(i,(q>>i)&1)}})}"
+              "for(var i=0;i<32;i++)pt(i,(q>>i)&1)}})}"
               "function tgl(i){fetch('/trel?i='+i).then(function(r){return r.json()})"
               ".then(function(j){j.ok?pt(i,j.on):m.textContent='не в тесте'})"
               ".catch(function(){m.textContent='ERR — сервер молчит'})}"
@@ -869,13 +887,15 @@
               "if(r.ok)st();else m.textContent=r.status==429?"
               "'слишком часто, подождите':'HTTP '+r.status})"
               ".catch(function(){m.textContent='ERR — сервер молчит'})}"
-              "function swp(){m.textContent='прогон...';var i=0,e=0;(function nx(){"
-              "if(i>=24){m.textContent=e?('готово, сбоев '+e):'готово';return}"
-              "fetch('/trel?i='+i+'&v=1').then(function(r){if(!r.ok)e++;"
-              "setTimeout(function(){fetch('/trel?i='+i+'&v=0')"
+              "function swpR(s,c){if(busy)return;busy=1;"
+              "m.textContent='прогон...';var i=0,e=0;(function nx(){"
+              "if(i>=c){busy=0;m.textContent=e?('готово, сбоев '+e):'готово';return}"
+              "fetch('/trel?i='+(s+i)+'&v=1').then(function(r){if(!r.ok)e++;"
+              "setTimeout(function(){fetch('/trel?i='+(s+i)+'&v=0')"
               ".then(function(){i++;setTimeout(nx,200)})"
               ".catch(function(){e++;i++;setTimeout(nx,200)})},700)})"
               ".catch(function(){e++;i++;setTimeout(nx,200)})})()}"
+              "function swp(){swpR(0,32)}"
               "function quit(){fetch('/tmode?on=0').then(function(){location='/settings'})}"
               "window.addEventListener('pagehide',function(){"
               "fetch('/tmode?on=0',{keepalive:true}).catch(function(){})});"
@@ -985,10 +1005,11 @@
     if (strncmp(path, "/trel?", 6) == 0) {
       if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
       int i = getParamInt(path, "i", -1);
-      if (!testMode || i < 0 || i >= 24)
+      if (!testMode || i < 0 || i >= 32)
         return sendJson(c, "200 OK", "{\"ok\":false}");
       int v = getParamInt(path, "v", -1);
-      uint8_t pin = 22 + i;                       // реле i → D22+i, активны LOW
+      uint8_t pin = (i < 24) ? (uint8_t)(RELAY_FIRST + i)
+                             : BANK_MAP[i - 24];  // 1–24: D22+i; 25–32: A0–A7
       bool on = (v >= 0) ? (v == 1) : (digitalRead(pin) != LOW);
       digitalWrite(pin, on ? LOW : HIGH);
       testModeUntil = millis() + TEST_MODE_MS;    // активность продлевает тест
@@ -1004,10 +1025,12 @@
     }
     if (strcmp(path, "/trelstate") == 0) {
       if (!rateOk(rip, RL_C_API, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
-      uint32_t m = 0;                             // 24 реле → 6 hex-ниббл, бит i = реле i
+      uint32_t m = 0;                             // 32 реле → 8 hex-ниббл, бит i = реле i
       for (uint8_t i = 0; i < 24; i++)
         if (digitalRead(RELAY_FIRST + i) == LOW) m |= 1UL << i;
-      snprintf(buf, sizeof(buf), "{\"ok\":true,\"t\":%d,\"m\":\"%06lx\"}",
+      for (uint8_t i = 0; i < BANK_COUNT; i++)
+        if (digitalRead(BANK_MAP[i]) == LOW) m |= 1UL << (24 + i);
+      snprintf(buf, sizeof(buf), "{\"ok\":true,\"t\":%d,\"m\":\"%08lx\"}",
               testMode ? 1 : 0, m);
       return sendJson(c, "200 OK", buf);
     }
@@ -1195,8 +1218,8 @@
       pinMode(p, OUTPUT);
     }
     for (uint8_t i = 0; i < BANK_COUNT; i++) {
-      digitalWrite(BANK_PIN_START + i, HIGH);
-      pinMode(BANK_PIN_START + i, OUTPUT);
+      digitalWrite(BANK_MAP[i], HIGH);
+      pinMode(BANK_MAP[i], OUTPUT);
     }
     // applied* уже соответствует железу → syncRelays не будет дёргать реле
     appliedBand = hwBand;
