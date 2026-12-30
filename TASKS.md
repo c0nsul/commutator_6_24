@@ -1,3 +1,15 @@
+# TASKS: mega_web v5.4 (30.12.2026)
+
+- [x] `/debug`: seq-события, miss/tx/rx в шапке, v5.4
+
+---
+
+# TASKS: mega_web v5.3 (30.12.2026)
+
+- [x] `/debug` + `/debuglog`: лог событий в .noinit (переживает jmp 0), v5.3
+
+---
+
 # TASKS: mega_web v5.2 (30.12.2026)
 
 - [x] Janitor: dead-end сразу / ESTABLISHED 10с, udpMiss×3 → netReset

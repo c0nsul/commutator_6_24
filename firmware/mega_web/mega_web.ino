@@ -1,6 +1,6 @@
   /*
   * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-  * Версия: 5.2 (30.12.2026)
+  * Версия: 5.4 (30.12.2026)
   * ---------------------------------------------------------------
   * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
   * Различие — только настройки в EEPROM (страница /settings).
@@ -44,7 +44,7 @@
   #include <EEPROM.h>
   #include <avr/wdt.h>
 
-  const char FW_VERSION[] = "5.2";
+  const char FW_VERSION[] = "5.4";
 
   // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -152,6 +152,7 @@
   bool      peerTxNow   = false;   // наше состояние сменилось — слать сразу
   unsigned long lastPeerRx = 0;
   unsigned long lastPeerTx = 0;
+  uint8_t       udpMiss    = 0;   // подряд проходов janitor без UDP-сокета
   EthernetUDP   udp;
   bool      rebootPending = false; // /reboot: jmp 0 после отправки ответа
   bool          beat     = false;  // мигающая * на LCD
@@ -189,9 +190,26 @@
   BlackBox bb __attribute__((section(".noinit")));
   const uint16_t BB_MAGIC = 0x5AC3;
 
+  // Кольцевой лог событий в .noinit: переживает jmp 0 — видно не только
+  // смерть, но и события, которые ей предшествовали (страница /debug).
+  struct Ev { uint32_t t; uint16_t seq; int8_t a, b; char tag; };
+  const uint8_t EV_N = 96;
+  Ev       evLog[EV_N] __attribute__((section(".noinit")));
+  uint8_t  evHead __attribute__((section(".noinit")));
+  uint16_t evSeq  __attribute__((section(".noinit")));   // сквозной номер —
+                                                       // millis сбрасывается
+                                                       // при jmp 0, seq — нет
+  void logEv(char tag, int8_t a, int8_t b) {
+    evLog[evHead].t = millis() / 1000;
+    evLog[evHead].seq = ++evSeq;
+    evLog[evHead].tag = tag; evLog[evHead].a = a; evLog[evHead].b = b;
+    evHead = (evHead + 1) % EV_N;
+  }
+
   void selfRestart() {
     bb.hang = bb.stage;
     bb.resets++;
+    logEv('X', bb.stage, 0);          // остаётся в .noinit — видно после рестарта
     asm volatile("jmp 0");
   }
 
@@ -355,6 +373,7 @@
     allRelaysOff();
     if (rb >= 0) digitalWrite(relayPin(rb, rp), LOW);
     appliedBand = rb; appliedPort = rp;
+    logEv('R', rb, rp);
     lcdDirty = true;
     stateVer++;
   }
@@ -377,6 +396,7 @@
       hwSince = millis();
     } else if (s != hwBand && millis() - hwSince >= HW_STABLE_MS) {
       hwBand = s;
+      logEv('W', s, 0);
       syncRelays();
     }
   }
@@ -786,6 +806,7 @@
               "<pre id=tr></pre>"
               "<button onclick=\"if(confirm('Перезагрузить устройство?'))fetch('/reboot')\">Reboot</button>"
               "<button onclick=\"location='/relaytest'\">ТЕСТ РЕЛЕ</button>"
+              "<button onclick=\"location='/debug'\">DEBUG LOG</button>"
               "<div style='margin:10px'><a href='/'>← На главную</a></div>"
               "<div class=note>Состояние (обновляется каждые 2 с):</div>"
               "<pre id=st style='text-align:left;font-size:12px;display:inline-block'></pre>"
@@ -823,6 +844,7 @@
     // блокировка), пока пир не вернётся или оператор не поставит peerGone.
     peerAlive = false;
     peerHearsUs = false;
+    logEv('P', peerBand, 0);
     stateVer++;
     lcdDirty = true;
   }
@@ -847,6 +869,7 @@
       if (!peerAlive || peerGone) {         // пир вернулся — ручной съём
         peerAlive = true;                   // блокировки больше не актуален
         peerGone = false;
+        logEv('P', b, 1);
         stateVer++;
         lcdDirty = true;
       }
@@ -869,7 +892,7 @@
     if (udp.beginPacket(peerIP, PEER_PORT)) {
       udp.write(p, sizeof(p));
       udp.endPacket();
-    }
+    } else logEv('p', 0, 0);          // нет свободного UDP-сокета
   }
 
   void pollPeer() {
@@ -901,6 +924,7 @@
 
   void enterTest() {
     testMode = true;
+    logEv('T', 1, 0);
     testModeUntil = millis() + TEST_MODE_MS;
     allRelaysOff();                  // предсказуемое состояние — всё выключено
     appliedBand = -1;                // иначе главная врёт: рисует «on» на
@@ -910,6 +934,7 @@
   }
   void exitTest() {
     testMode = false;
+    logEv('T', 0, 0);
     appliedBand = -2;                // форсировать resync к реальному состоянию
     lcdDirty = true;
   }
@@ -991,10 +1016,73 @@
     sendJson(c, "200 OK", out);
   }
 
+  // ------------------------- СТРАНИЦА ДЕБАГА (/debug) -------------------------
+
+  void sendDebugPage(Print &c) {
+    sendHead(c, "200 OK", "text/html; charset=utf-8");
+    c.print(F("<!DOCTYPE html><html><head><meta charset=utf-8>"
+              "<meta name=viewport content='width=device-width'>"
+              "<title>Debug log</title><style>"
+              "body{font-family:monospace;background:#222;color:#eee;text-align:center}"
+              "table{margin:auto;border-collapse:collapse;font-size:13px}"
+              "td{padding:1px 10px;text-align:left;border-bottom:1px solid #333}"
+              "tr:nth-child(odd){background:#262626}.dead{color:#f66;font-size:18px}"
+              ".lg{color:#8af;font-size:11px;line-height:1.6}</style></head><body>"
+              "<h3>DEBUG LOG <span id=st></span></h3><div id=alive></div>"
+              "<table id=log></table>"
+              "<div class=lg>H=HTTP запрос(1-я буква пути,IP) h=ответ отправлен "
+              "S=сокет убит(индекс,статус hex) N=сеть(0=netReset,1=server.begin) "
+              "P=пир(диапазон,1=жив/0=lost) W=HW-диапазон R=реле(band,port) "
+              "T=тест p=UDP-отправка не удалась B=boot(1=холод) X=рестарт(этап)</div>"
+              "<div><a href='/settings' style='color:#8af'>← Настройки</a></div>"
+              "<script>var T={'H':'HTTP req','h':'HTTP ok','S':'sock kill',"
+              "'N':'net','P':'peer','W':'HW band','R':'relay','T':'test',"
+              "'p':'UDP fail','B':'boot','X':'restart'};"
+              "function poll(){fetch('/debuglog').then(function(r){return r.json()})"
+              ".then(function(j){"
+              "document.getElementById('alive').innerHTML='up:'+j.up+'s rst:'+j.rst"
+              "+' netr:'+j.netr+' sk:'+j.sk+' pa:'+j.pa"
+              "+' miss:'+j.miss+' tx:'+j.tx+'s rx:'+j.rx+'s';"
+              "var h='';for(var i=j.ev.length-1;i>=0;i--){var e=j.ev[i];"
+              "h+='<tr><td>#'+e[0]+'</td><td>'+e[1]+'s</td><td>'+e[2]+'</td><td>'+"
+              "(T[e[2]]||'')+'</td><td>'+e[3]+'</td><td>'+e[4]+'</td></tr>'}"
+              "document.getElementById('log').innerHTML=h;"
+              "document.getElementById('st').textContent='';})"
+              ".catch(function(){document.getElementById('st').innerHTML="
+              "'<span class=dead>НЕТ СВЯЗИ — последние события выше</span>'})}"
+              "setInterval(poll,2000);poll();</script></body></html>"));
+  }
+
+  void debugLogJson(Print &c) {
+    char sk[2 * MAX_SOCK_NUM + 1] = {0};
+    for (uint8_t i = 0; i < sockCount(); i++)
+      snprintf(sk + 2 * i, 3, "%02x", EthernetClient(i).status());
+    sendHead(c, "200 OK", "application/json");
+    char buf[96];
+    snprintf(buf, sizeof(buf),
+            "{\"up\":%lu,\"rst\":%u,\"netr\":%u,\"sk\":\"%s\",\"pa\":%d,"
+            "\"miss\":%u,\"tx\":%lu,\"rx\":%lu,\"ev\":[",
+            millis() / 1000, bb.resets, bb.netr, sk, peerAlive ? 1 : 0,
+            udpMiss,
+            (millis() - lastPeerTx) / 1000, (millis() - lastPeerRx) / 1000);
+    c.print(buf);
+    bool first = true;
+    for (uint8_t k = 0; k < EV_N; k++) {
+      const Ev &e = evLog[(evHead + k) % EV_N];
+      if (!e.tag) continue;                 // хвост после cold-boot очистки
+      snprintf(buf, sizeof(buf), "%s[%u,%lu,\"%c\",%d,%d]", first ? "" : ",",
+              (unsigned)e.seq, (unsigned long)e.t, e.tag, (int)e.a, (int)e.b);
+      c.print(buf);
+      first = false;
+    }
+    c.print(F("]}"));
+  }
+
   // ------------------------- HTTP МАРШРУТИЗАТОР -------------------------
 
   void route(EthernetClient &cl, Print &c, char* path) {
     IPAddress rip = cl.remoteIP();
+    logEv('H', path[0] == '/' && path[1] ? path[1] : path[0], (int8_t)rip[3]);
     char buf[48];
 
     if (strcmp(path, "/") == 0) {
@@ -1080,6 +1168,14 @@
     if (strcmp(path, "/dstate") == 0) {
       if (!rateOk(rip, RL_C_API, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
       return doubleState(c);
+    }
+    if (strcmp(path, "/debug") == 0) {
+      if (!rateOk(rip, RL_C_PAGE, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+      return sendDebugPage(c);
+    }
+    if (strcmp(path, "/debuglog") == 0) {
+      if (!rateOk(rip, RL_C_API, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+      return debugLogJson(c);
     }
     if (strcmp(path, "/relaytest") == 0) {
       if (!rateOk(rip, RL_C_PAGE, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
@@ -1174,6 +1270,7 @@
     }
     out.send();
     client.stop();
+    logEv('h', req[0] == 'G' ? req[5] : req[0], 0);   // запрос отработал до конца
 
     if (rebootPending) {
       delay(200);
@@ -1267,8 +1364,6 @@
   uint8_t       sockPrev[MAX_SOCK_NUM] = {0};
   uint8_t       noListen = 0;             // подряд проходов без LISTEN
   unsigned long noListenSince = 0;        // когда слушатель впервые пропал
-  uint8_t       udpMiss = 0;              // подряд проходов без UDP-сокета
-
   void netReset() {
     bb.netr++;                          // диагностика: сбросы чипа в /api/state
     udp.stop();
@@ -1312,6 +1407,12 @@
       bb.netr = 0;
     }
     bb.stage = ST_SETUP;
+    if (coldBoot) {                      // лог с прошлого включения не нужен
+      memset(evLog, 0, sizeof(evLog));
+      evHead = 0;
+      evSeq = 0;
+    }
+    logEv('B', coldBoot ? 1 : 0, 0);
     digitalWrite(SD_CS_PIN, HIGH);       // SD на шилде не должна лезть в SPI
     pinMode(SD_CS_PIN, OUTPUT);
 
@@ -1390,6 +1491,7 @@
         SPI.beginTransaction(SPI_ETHERNET_SETTINGS);
         W5100Class::execCmdSn(i, Sock_CLOSE);  // → CLOSED, available() переслушает
         SPI.endTransaction();
+        logEv('S', i, s);                  // кто и в каком статусе убит
       }
     }
     if (haveListen) { noListen = 0; noListenSince = 0; }
@@ -1399,8 +1501,12 @@
     }
     if (haveUdp) udpMiss = 0; else udpMiss++;
     if (noListen >= 10 || udpMiss >= 3) {   // сброс чипа и сети
+      logEv('N', 0, noListen + udpMiss);
       netReset();
-    } else if (!haveListen) server.begin(); // слушатель потерян — поднять заново
+    } else if (!haveListen) {
+      server.begin();                     // слушатель потерян — поднять заново
+      logEv('N', 1, noListen);
+    }
   }
 
   unsigned long lastJanitor   = 0;

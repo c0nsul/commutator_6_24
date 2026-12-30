@@ -4,9 +4,9 @@
 - Любые правки прошивки → **версия +0.1**.
 - `mega_web`: менять `FW_VERSION` (одно место) + строку `Версия:` в шапке файла.
   Версия выводится: LCD при загрузке, `/`, `/settings`, `/api/state` (`"fw"`), Serial.
-- Текущая версия: mega_web **v5.2** (липкий peerBand + peerGone, холодный
-  старт ждёт пира ≤2с; janitor: dead-end сразу, ESTABLISHED 10с, UDP-miss
-  гистерезис ×3 → netReset; `bb.netr` — счётчик сбросов W5100 в /api/state) (только статика; обмен между платами —
+- Текущая версия: mega_web **v5.4** (липкий peerBand + peerGone; janitor
+  по ревью; **`/debug` — кольцевой лог в .noinit** с seq-хронологией +
+  шапка up/rst/netr/sk/pa/miss/tx/rx) (только статика; обмен между платами —
   UDP :8888, несовместим с v4.4 → прошивать обе; watchdog в режиме
   прерывания + чёрный ящик `rst`/`hang` в `.noinit`; LCD `OK/1W/NP` + `*`;
   веб-ответы через буфер `BufOut`; W5100: 4 сокета, sockJanitor не трогает
