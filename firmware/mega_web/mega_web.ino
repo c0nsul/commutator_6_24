@@ -1,6 +1,6 @@
   /*
   * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-  * Версия: 5.0 (30.12.2026)
+  * Версия: 5.1 (30.12.2026)
   * ---------------------------------------------------------------
   * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
   * Различие — только настройки в EEPROM (страница /settings).
@@ -44,7 +44,7 @@
   #include <EEPROM.h>
   #include <avr/wdt.h>
 
-  const char FW_VERSION[] = "5.0";
+  const char FW_VERSION[] = "5.1";
 
   // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -91,11 +91,11 @@
   const uint16_t     PEER_PORT        = 8888;
   const uint16_t     PEER_SEND_MS     = 300;   // период, когда пир слышен
   const uint16_t     PEER_SEND_OFF_MS = 2000;  // пира нет: ARP блокирует ~0.4с
-  const uint32_t     PEER_LOST_MS     = 5000;  // нет пакетов → PEER_OFFLINE
+  const uint32_t     PEER_LOST_MS     = 5000;  // нет пакетов → peerAlive=false
   const uint8_t      PEER_MAGIC0      = 0xC6;
   const uint8_t      PEER_MAGIC1      = 0x24;
   const uint8_t      PEER_PKT_LEN     = 5;     // magic0, magic1, band, port, hears
-  const int8_t       PEER_OFFLINE     = -2;
+  const uint16_t     PEER_WAIT_MS     = 2000;  // холодный старт: ждать пира
   const uint32_t     TEST_MODE_MS     = 300000;// авто-выход из теста реле, 5 мин
 
   // Повторы W5100: 100мс ×3 → пропавший клиент отпускает чип за ~1.5с
@@ -112,6 +112,7 @@
   // ------------------------- EEPROM -------------------------
   // 0-1 magic 0xC6,0x24 | 2 ver | 3 webBand | 4-9 lastPort[6] |
   // 10-13 наш IP | 14-17 IP пира | 18-23 MAC | 24..407 labels[6][4][16]
+  // 408 peerGone (оператор: пир физически выключен → липкую блокировку снять)
 
   const uint8_t  EE_MAGIC0   = 0xC6;
   const uint8_t  EE_MAGIC1   = 0x24;
@@ -122,6 +123,7 @@
   const uint16_t EE_PEER     = 14;
   const uint16_t EE_MAC      = 18;
   const uint16_t EE_LABELS   = 24;
+  const uint16_t EE_GONE     = 408;   // = EE_LABELS + BAND*PORT*LABEL_LEN
   const uint8_t  LABEL_LEN   = 16;   // 15 символов + '\0'
 
   // ------------------------- СОСТОЯНИЕ -------------------------
@@ -135,8 +137,13 @@
   int8_t    curPort = -1;          // эффективный порт
   int8_t    appliedBand = -2;      // что реально включено в реле
   int8_t    appliedPort = -1;
-  int8_t    peerBand = PEER_OFFLINE;
+  int8_t    peerBand = -1;         // ЛИПКИЙ: последний известный диапазон пира —
+                                   // при потере связи остаётся занятым до
+                                   // возврата пира или флага peerGone
   int8_t    peerPort = -1;           // выбранный порт у пира (для строки «2 место»)
+  bool      peerAlive = false;       // пакеты пира приходят (< PEER_LOST_MS)
+  bool      peerGone  = false;       // оператор: пир выключен физически (EEPROM)
+  uint32_t  bootGraceUntil = 0;      // холодный старт: до пакета пира или +2с
   uint8_t   lastPort[BAND_COUNT];
   char      labels[BAND_COUNT][PORT_COUNT][LABEL_LEN];
   IPAddress myIP, peerIP;
@@ -246,6 +253,7 @@
         for (uint8_t i = 0; i < LABEL_LEN; i++)
           EEPROM.update(EE_LABELS + (b * PORT_COUNT + p) * LABEL_LEN + i,
                         labels[b][p][i]);
+    EEPROM.update(EE_GONE, peerGone ? 1 : 0);
   }
 
   void cfgDefaults() {
@@ -255,6 +263,7 @@
     peerIP = FALLBACK_PEER;
     genMac();
     memset(labels, 0, sizeof(labels));
+    peerGone = false;
   }
 
   void cfgLoad() {
@@ -275,6 +284,11 @@
       peerIP[i] = EEPROM.read(EE_PEER + i);
     }
     for (uint8_t i = 0; i < 6; i++) mac[i] = EEPROM.read(EE_MAC + i);
+    if (mac[0] != 0x02 || mac[1] != 0xDE || mac[2] != 0xAD) {   // мусор → новый MAC
+      genMac();
+      for (uint8_t i = 0; i < 6; i++) EEPROM.update(EE_MAC + i, mac[i]);
+    }
+    peerGone = (EEPROM.read(EE_GONE) == 1);
     for (uint8_t b = 0; b < BAND_COUNT; b++)
       for (uint8_t p = 0; p < PORT_COUNT; p++) {
         for (uint8_t i = 0; i < LABEL_LEN; i++)
@@ -309,7 +323,13 @@
   // Конфликт: аппаратная команда ведёт на диапазон, занятый пиром.
   // Аппаратно ничего не делаем — ждём реакции оператора (веб-баннер +
   // "BAND ERROR" на LCD, кнопки портов заблокированы).
-  bool bandConflict() { return (hwBand >= 0 && hwBand == peerBand); }
+  // Диапазон занят пиром — в т.ч. при потере связи (липкая блокировка:
+  // молчащий пир мог продолжать работать). Снимается возвратом пира или
+  // осознанным peerGone (чекбокс в /settings — «второй мозг выключен»).
+  bool bandConflict() {
+    if (hwBand < 0 || hwBand != peerBand) return false;
+    return !(peerGone && !peerAlive);
+  }
 
   // Применяет (band, port) к реле, если изменилось
   void syncRelays() {
@@ -322,6 +342,10 @@
       peerTxNow = true;
       stateVer++;
     }
+
+    // Холодный старт: не коммутируем, пока не услышим пира (≤2с) —
+    // убирает гонку «обе платы включили один диапазон до первого UDP».
+    if (!peerAlive && (long)(millis() - bootGraceUntil) < 0) return;
 
     int8_t rb = nb, rp = np;
     if (bandConflict()) { rb = -1; rp = -1; }    // КАТЕГОРИЧЕСКИ: диапазон занят
@@ -358,10 +382,11 @@
 
   // b = -1 → текущий диапазон; p = -1 → lastPort
   // Возврат: HTTP-код (200 OK / 400 / 409 / 423)
-  uint16_t doSelect(int8_t b, int8_t p) {
-    int8_t band = (b >= 0) ? b : curBand;
+  uint16_t doSelect(int b, int p) {
+    // Диапазон ДО каста в int8_t: band=256 → 400, а не «диапазон 0»
+    if (b < -1 || b >= BAND_COUNT || p < -1 || p >= PORT_COUNT) return 400;
+    int8_t band = (b >= 0) ? (int8_t)b : curBand;
     if (band < 0 || band >= BAND_COUNT) return 400;
-    if (p < -1 || p >= PORT_COUNT) return 400;   // мусор в query ≠ lastPort
     if (hwBand >= 0 && band != hwBand) return 423;   // диапазон задан аппаратно
     if (hwBand < 0) return 423;                      // нет HW-сигнала — выбирать нечего
     if (band == peerBand) return 409;                // занято пиром
@@ -473,24 +498,50 @@
 
   void buildState(char* b, uint8_t n) {
     // Сырые статусы аппаратных сокетов (SnSR hex) — видно зомби вживую
-    char sk[2 * MAX_SOCK_NUM + 1];
+    char sk[2 * MAX_SOCK_NUM + 1] = {0};
     for (uint8_t i = 0; i < sockCount(); i++)
       snprintf(sk + 2 * i, 3, "%02x", EthernetClient(i).status());
-    snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"hears\":%d,\"hw\":%d,\"hs\":%d,\"sk\":\"%s\",\"up\":%lu,\"rst\":%u,\"hang\":\"%s\",\"ver\":%u,\"fw\":\"%s\"}",
-            curBand, curPort, peerBand, peerPort, peerHearsUs ? 1 : 0,
+    snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"pa\":%d,\"hears\":%d,\"hw\":%d,\"hs\":%d,\"sk\":\"%s\",\"up\":%lu,\"rst\":%u,\"hang\":\"%s\",\"ver\":%u,\"fw\":\"%s\"}",
+            curBand, curPort, peerBand, peerPort, peerAlive ? 1 : 0, peerHearsUs ? 1 : 0,
             hwBand >= 0 ? 1 : 0, Ethernet.hardwareStatus(), sk, millis() / 1000,
             bb.resets, hangName(), stateVer, FW_VERSION);
   }
 
   // ------------------------- ПАРСИНГ ЗАПРОСА -------------------------
 
+  // Строгий int: опциональный минус + ≥1 цифра, дальше & / пробел / конец.
+  // «2abc», пустое значение и переполнение → def (раньше atoi давал 2/мусор).
   int getParamInt(const char* q, const char* key, int def) {
     char pat[16];
     snprintf(pat, sizeof(pat), "%s=", key);
     const char* p = strstr(q, pat);
     if (!p) return def;
     if (p > q && p[-1] != '?' && p[-1] != '&') return def;
-    return atoi(p + strlen(pat));
+    p += strlen(pat);
+    bool neg = (*p == '-');
+    if (neg) p++;
+    if (*p < '0' || *p > '9') return def;
+    long v = 0;
+    while (*p >= '0' && *p <= '9') {
+      v = v * 10 + (*p++ - '0');
+      if (v > 32767) return def;
+    }
+    if (*p && *p != '&' && *p != ' ') return def;
+    return (int)(neg ? -v : v);
+  }
+
+  // IP из четырёх октетов a.b.c.d: все обязаны быть и быть 0..255.
+  bool parseQuad(const char* q, IPAddress &ip) {
+    uint8_t o[4];
+    char key[2] = {'a', 0};
+    for (uint8_t i = 0; i < 4; i++) {
+      key[0] = 'a' + i;
+      int v = getParamInt(q, key, -1);
+      if (v < 0 || v > 255) return false;
+      o[i] = (uint8_t)v;
+    }
+    ip = IPAddress(o[0], o[1], o[2], o[3]);
+    return true;
   }
 
   uint8_t hexVal(char c) {
@@ -595,8 +646,14 @@
 
     // Вторая строка: состояние второй станции + HW + ссылка настроек
     c.print(F("<div class=peer>2 место: "));
-    if (peerBand == PEER_OFFLINE) {
+    if (!peerAlive) {
       c.print(F("<b style='color:#d66'>OFFLINE</b>"));
+      if (peerBand >= 0) {                      // липкая блокировка видна
+        snprintf(buf, sizeof(buf),
+                " (последний: <b>%s</b>%s)", BAND_NAMES[peerBand],
+                peerGone ? " — разблок." : "");
+        c.print(buf);
+      } else if (peerGone) c.print(F(" (пир отключён)"));
     } else if (peerBand < 0) {
       c.print(F("свободно"));
     } else {
@@ -607,7 +664,7 @@
         c.print(buf);
       }
     }
-    if (peerBand != PEER_OFFLINE && !peerHearsUs)
+    if (peerAlive && !peerHearsUs)
       c.print(F(" <b style='color:#da6'>(нас не слышит)</b>"));
     if (hwBand >= 0) c.print(F(" | диапазон: HW"));
     else c.print(F(" | <b style='color:#da6'>нет HW-сигнала</b>"));
@@ -719,6 +776,11 @@
               "<form action='/setpeer'>IP второго мозга: "));
     ipInputs(c, "a", peerIP);
     c.print(F(" <button>Сохранить</button></form>"
+              "<form action='/setgone'><label>"
+              "<input type=checkbox name=on value=1"));
+    c.print(peerGone ? " checked" : "");
+    c.print(F("> второй мозг выключен физически (снять блокировку диапазона)"
+              "</label> <button>Сохранить</button></form>"
               "<button onclick=\"testP()\">Тест связи с пиром</button>"
               "<pre id=tr></pre>"
               "<button onclick=\"if(confirm('Перезагрузить устройство?'))fetch('/reboot')\">Reboot</button>"
@@ -755,11 +817,19 @@
   // ------------------------- ОБМЕН С ПИРОМ (UDP) -------------------------
 
   void peerReset() {
-    peerBand = PEER_OFFLINE;
-    peerPort = -1;
+    // peerBand/peerPort НЕ стираем: потеря связи ≠ пир выключился.
+    // Последний известный диапазон продолжает считаться занятым (липкая
+    // блокировка), пока пир не вернётся или оператор не поставит peerGone.
+    peerAlive = false;
     peerHearsUs = false;
     stateVer++;
     lcdDirty = true;
+  }
+
+  void peerForget() {                   // смена IP пира вручную — старая
+    peerReset();                        // блокировка не канает: забываем всё
+    peerBand = -1;
+    peerPort = -1;
   }
 
   void peerReceive() {
@@ -773,6 +843,12 @@
       int8_t b = (int8_t)p[2], pp = (int8_t)p[3];
       if (b < -1 || b >= BAND_COUNT || pp < -1 || pp >= PORT_COUNT) continue;
       lastPeerRx = millis();
+      if (!peerAlive || peerGone) {         // пир вернулся — ручной съём
+        peerAlive = true;                   // блокировки больше не актуален
+        peerGone = false;
+        stateVer++;
+        lcdDirty = true;
+      }
       bool hears = p[4] != 0;
       if (b == peerBand && pp == peerPort && hears == peerHearsUs) continue;
       peerBand = b; peerPort = pp; peerHearsUs = hears;
@@ -782,13 +858,13 @@
   }
 
   void peerSend() {
-    uint16_t every = (peerBand == PEER_OFFLINE) ? PEER_SEND_OFF_MS : PEER_SEND_MS;
+    uint16_t every = peerAlive ? PEER_SEND_MS : PEER_SEND_OFF_MS;
     if (!peerTxNow && millis() - lastPeerTx < every) return;
     peerTxNow = false;
     lastPeerTx = millis();
     const uint8_t p[PEER_PKT_LEN] = {PEER_MAGIC0, PEER_MAGIC1, (uint8_t)curBand,
                                      (uint8_t)curPort,
-                                     (uint8_t)(peerBand != PEER_OFFLINE)};
+                                     (uint8_t)peerAlive};
     if (udp.beginPacket(peerIP, PEER_PORT)) {
       udp.write(p, sizeof(p));
       udp.endPacket();
@@ -796,10 +872,10 @@
   }
 
   void pollPeer() {
-    bool wasOffline = (peerBand == PEER_OFFLINE);
+    bool wasOffline = !peerAlive;
     peerReceive();
-    if (wasOffline && peerBand != PEER_OFFLINE) peerTxNow = true;  // сразу ответить
-    if (peerBand != PEER_OFFLINE && millis() - lastPeerRx > PEER_LOST_MS) peerReset();
+    if (wasOffline && peerAlive) peerTxNow = true;  // сразу ответить
+    if (peerAlive && millis() - lastPeerRx > PEER_LOST_MS) peerReset();
     peerSend();
   }
 
@@ -807,7 +883,7 @@
 
   void testPeer(Print &c) {
     char out[96];
-    if (peerBand != PEER_OFFLINE) {
+    if (peerAlive) {
       snprintf(out, sizeof(out),
               "{\"ok\":true,\"age\":%lu,\"peer\":\"%u.%u.%u.%u\",\"band\":%d,\"hears\":%s}",
               (unsigned long)(millis() - lastPeerRx),
@@ -910,7 +986,7 @@
     snprintf(out, sizeof(out),
              "{\"us\":%s,\"peer\":{\"band\":%d,\"port\":%d,\"ok\":%s}}",
              ub, peerBand, peerPort,
-             (peerBand == PEER_OFFLINE) ? "false" : "true");
+             peerAlive ? "true" : "false");
     sendJson(c, "200 OK", out);
   }
 
@@ -939,7 +1015,7 @@
       if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
       int b = getParamInt(path, "band", -1);
       int p = getParamInt(path, "port", -1);
-      switch (doSelect((int8_t)b, (int8_t)p)) {
+      switch (doSelect(b, p)) {
         case 200: return redirect(c, "/");
         case 409: return sendErr(c, "409 Conflict", "Диапазон занят другим оператором");
         case 423: return sendErr(c, "423 Locked", "Диапазон задан аппаратно (6x2)");
@@ -967,21 +1043,33 @@
     }
     if (strncmp(path, "/setip?", 7) == 0) {
       if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
-      IPAddress nip(getParamInt(path, "a", 0), getParamInt(path, "b", 0),
-                    getParamInt(path, "c", 0), getParamInt(path, "d", 0));
-      if (nip[0] == 0) return sendErr(c, "400 Bad Request", "Некорректный IP");
+      IPAddress nip;
+      if (!parseQuad(path, nip) || nip[0] == 0)
+        return sendErr(c, "400 Bad Request", "Некорректный IP");
       myIP = nip;
       saveNet();
       return redirect(c, "/settings");
     }
     if (strncmp(path, "/setpeer?", 9) == 0) {
       if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
-      IPAddress nip(getParamInt(path, "a", 0), getParamInt(path, "b", 0),
-                    getParamInt(path, "c", 0), getParamInt(path, "d", 0));
-      if (nip[0] == 0) return sendErr(c, "400 Bad Request", "Некорректный IP");
+      IPAddress nip;
+      if (!parseQuad(path, nip) || nip[0] == 0)
+        return sendErr(c, "400 Bad Request", "Некорректный IP");
+      IPAddress eff = myIP[0] ? myIP : FALLBACK_IP;
+      if (nip == eff) return sendErr(c, "400 Bad Request", "Пир = мы сами?");
       peerIP = nip;
       saveNet();
-      peerReset();
+      peerForget();
+      return redirect(c, "/settings");
+    }
+    if (strncmp(path, "/setgone?", 9) == 0) {
+      if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+      int on = getParamInt(path, "on", 0);
+      if (on != 0 && on != 1) return sendErr(c, "400 Bad Request", "on=0|1");
+      peerGone = (on == 1);
+      EEPROM.update(EE_GONE, peerGone ? 1 : 0);
+      stateVer++;
+      lcdDirty = true;
       return redirect(c, "/settings");
     }
     if (strcmp(path, "/testpeer") == 0) {
@@ -998,7 +1086,9 @@
     }
     if (strncmp(path, "/tmode?", 7) == 0) {
       if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
-      if (getParamInt(path, "on", 0)) enterTest(); else exitTest();
+      int on = getParamInt(path, "on", -1);
+      if (on != 0 && on != 1) return sendJson(c, "200 OK", "{\"ok\":false}");
+      if (on) enterTest(); else exitTest();
       snprintf(buf, sizeof(buf), "{\"ok\":true,\"t\":%d}", testMode ? 1 : 0);
       return sendJson(c, "200 OK", buf);
     }
@@ -1008,6 +1098,8 @@
       if (!testMode || i < 0 || i >= 32)
         return sendJson(c, "200 OK", "{\"ok\":false}");
       int v = getParamInt(path, "v", -1);
+      if (v < -1 || v > 1)
+        return sendJson(c, "200 OK", "{\"ok\":false}");
       uint8_t pin = (i < 24) ? (uint8_t)(RELAY_FIRST + i)
                              : BANK_MAP[i - 24];  // 1–24: D22+i; 25–32: A0–A7
       bool on = (v >= 0) ? (v == 1) : (digitalRead(pin) != LOW);
@@ -1050,23 +1142,28 @@
 
     char req[160];
     uint8_t n = 0;
+    bool reqLong = false;
     // Нормальный GET приходит за ~1 мс; >150 мс молчания = брошенный клиент
     unsigned long dl = millis() + 150;
-    while (client.connected() && millis() < dl) {
+    while (client.connected() && (long)(millis() - dl) < 0) {
       if (client.available()) {
         char ch = client.read();
         if (ch == '\n') break;
-        if (ch != '\r' && n < sizeof(req) - 1) req[n++] = ch;
+        if (ch == '\r') continue;
+        if (n < sizeof(req) - 1) req[n++] = ch;
+        else reqLong = true;
       }
     }
     req[n] = 0;
 
     // слить остаток заголовков (короткое окно)
     dl = millis() + 30;
-    while (client.available() && millis() < dl) client.read();
+    while (client.available() && (long)(millis() - dl) < 0) client.read();
 
     BufOut out(client);
-    if (strncmp(req, "GET ", 4) == 0) {
+    if (reqLong) {
+      sendErr(out, "414 URI Too Long", "Запрос длиннее 159 байт");
+    } else if (strncmp(req, "GET ", 4) == 0) {
       char* path = req + 4;
       char* sp = strchr(path, ' ');
       if (sp) *sp = 0;
@@ -1092,7 +1189,7 @@
 
   // Связь с пиром: OK / 1W (мы его слышим, он нас — нет) / NP (не слышим)
   const char* peerMark() {
-    if (peerBand == PEER_OFFLINE) return "NP";
+    if (!peerAlive) return "NP";
     return peerHearsUs ? "OK" : "1W";
   }
 
@@ -1193,7 +1290,8 @@
 
   void setup() {
     wdt_disable();                       // после jmp 0 watchdog ещё взведён
-    if (bb.magic != BB_MAGIC || bb.hang >= ST_N) {   // включение питания
+    bool coldBoot = (bb.magic != BB_MAGIC || bb.hang >= ST_N);
+    if (coldBoot) {                                // включение питания
       bb.magic = BB_MAGIC;
       bb.resets = 0;
       bb.hang = ST_SETUP;
@@ -1210,7 +1308,10 @@
 
     hwBand = readHwRaw();                  // сырое чтение (без антидребезга —
     hwCandidate = hwBand;                  // шум скорректирует pollInputs за ~30 мс)
-    uint8_t keepPin = (hwBand >= 0) ? relayPin(hwBand, lastPort[hwBand]) : 0;
+    // Холодный старт — реле НЕ зажигаем сразу: ждём пакет пира ≤2с,
+    // иначе обе платы успевают включить один диапазон до первого UDP.
+    // Тёплый рестарт (jmp 0) — keepPin как раньше, реле не отпускает.
+    uint8_t keepPin = (!coldBoot && hwBand >= 0) ? relayPin(hwBand, lastPort[hwBand]) : 0;
     for (uint8_t p = RELAY_FIRST; p <= RELAY_LAST; p++) {
       // keepPin: digitalWrite(LOW) до OUTPUT — реле включается сразу при
       // установке OUTPUT (микросекунды). Это ПЛАНИРУЕМОЕ включение, не щелчок.
@@ -1221,9 +1322,12 @@
       digitalWrite(BANK_MAP[i], HIGH);
       pinMode(BANK_MAP[i], OUTPUT);
     }
-    // applied* уже соответствует железу → syncRelays не будет дёргать реле
-    appliedBand = hwBand;
+    // applied* = реальное состояние пинов: при тёплом рестарте keepPin
+    // уже держит реле → syncRelays не дёргает; при холодном всё выкл →
+    // -1, чтобы после окна ожидания пира реле реально включилось.
+    appliedBand = coldBoot ? -1 : hwBand;
     appliedPort = (hwBand >= 0) ? (int8_t)lastPort[hwBand] : (int8_t)-1;
+    bootGraceUntil = millis() + PEER_WAIT_MS;
 
     Serial.begin(115200);
     Serial.print(F("mega_web v"));
@@ -1310,11 +1414,13 @@
       selfRestart();
 
     // Sysinfo-оверлей на LCD: окно 2.5с раз в 30с, потом вернуть экран
-    if (millis() > nextDbg) { nextDbg = millis() + 30000; dbgUntil = millis() + 2500; lcdDirty = true; }
-    else if (dbgUntil && millis() > dbgUntil) { dbgUntil = 0; lcdDirty = true; }
+    // Разности вместо «>»: прямые сравнения ломаются на переполнении
+    // millis() (~49,7 суток) — устройство работает месяцами.
+    if ((long)(millis() - nextDbg) >= 0) { nextDbg = millis() + 30000; dbgUntil = millis() + 2500; lcdDirty = true; }
+    else if (dbgUntil && (long)(millis() - dbgUntil) >= 0) { dbgUntil = 0; lcdDirty = true; }
 
     // Тест реле сам себя не завершит: забыли страницу → авто-выход
-    if (testMode && millis() > testModeUntil) exitTest();
+    if (testMode && (long)(millis() - testModeUntil) >= 0) exitTest();
 
     // Дренируем очередь клиентов до 4 за итерацию — пока loop занят,
     // входящие не должны копиться в очереди.

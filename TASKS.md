@@ -1,3 +1,13 @@
+# TASKS: mega_web v5.1 (30.12.2026)
+
+- [x] `peerAlive` + sticky `peerBand` + `peerGone` (EEPROM, /setgone)
+- [x] Холодный старт: реле только после пира или через 2с (keepPin — лишь warm)
+- [x] `getParamInt` строгий; `doSelect(int)` валидация до каста
+- [x] IP-октеты + пир≠self; req overflow→414; millis-разности; sk init
+- [x] /trel v strict; /tmode on strict; MAC check; версия 5.1 + доки
+
+---
+
 # TASKS: mega_web v5.0 (30.12.2026)
 
 - [x] `/relaytest`: 32 реле — 6 диапазонов + строка BANK (резерв), v5.0
