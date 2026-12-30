@@ -1,6 +1,6 @@
   /*
   * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-  * Версия: 5.1 (30.12.2026)
+  * Версия: 5.2 (30.12.2026)
   * ---------------------------------------------------------------
   * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
   * Различие — только настройки в EEPROM (страница /settings).
@@ -44,7 +44,7 @@
   #include <EEPROM.h>
   #include <avr/wdt.h>
 
-  const char FW_VERSION[] = "5.1";
+  const char FW_VERSION[] = "5.2";
 
   // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -184,7 +184,8 @@
   // .noinit переживает jmp 0, теряется только при выключении питания.
   enum { ST_SETUP, ST_NET, ST_HTTP, ST_PEER, ST_LCD, ST_N };
   const char* const STAGE_NAMES[ST_N] = {"SETUP", "NET", "HTTP", "PEER", "LCD"};
-  struct BlackBox { uint16_t magic; uint16_t resets; uint8_t stage; uint8_t hang; };
+  struct BlackBox { uint16_t magic; uint16_t resets; uint8_t stage; uint8_t hang;
+                    uint8_t netr; };             // сбросы W5100 (netReset)
   BlackBox bb __attribute__((section(".noinit")));
   const uint16_t BB_MAGIC = 0x5AC3;
 
@@ -501,10 +502,10 @@
     char sk[2 * MAX_SOCK_NUM + 1] = {0};
     for (uint8_t i = 0; i < sockCount(); i++)
       snprintf(sk + 2 * i, 3, "%02x", EthernetClient(i).status());
-    snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"pa\":%d,\"hears\":%d,\"hw\":%d,\"hs\":%d,\"sk\":\"%s\",\"up\":%lu,\"rst\":%u,\"hang\":\"%s\",\"ver\":%u,\"fw\":\"%s\"}",
+    snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"pa\":%d,\"hears\":%d,\"hw\":%d,\"hs\":%d,\"sk\":\"%s\",\"up\":%lu,\"rst\":%u,\"hang\":\"%s\",\"netr\":%u,\"ver\":%u,\"fw\":\"%s\"}",
             curBand, curPort, peerBand, peerPort, peerAlive ? 1 : 0, peerHearsUs ? 1 : 0,
             hwBand >= 0 ? 1 : 0, Ethernet.hardwareStatus(), sk, millis() / 1000,
-            bb.resets, hangName(), stateVer, FW_VERSION);
+            bb.resets, hangName(), bb.netr, stateVer, FW_VERSION);
   }
 
   // ------------------------- ПАРСИНГ ЗАПРОСА -------------------------
@@ -784,7 +785,7 @@
               "<button onclick=\"testP()\">Тест связи с пиром</button>"
               "<pre id=tr></pre>"
               "<button onclick=\"if(confirm('Перезагрузить устройство?'))fetch('/reboot')\">Reboot</button>"
-              "<a href='/relaytest'><button>ТЕСТ РЕЛЕ</button></a>"
+              "<button onclick=\"location='/relaytest'\">ТЕСТ РЕЛЕ</button>"
               "<div style='margin:10px'><a href='/'>← На главную</a></div>"
               "<div class=note>Состояние (обновляется каждые 2 с):</div>"
               "<pre id=st style='text-align:left;font-size:12px;display:inline-block'></pre>"
@@ -1261,12 +1262,25 @@
 
   // Повторный Ethernet.begin чип НЕ сбрасывает (библиотека считает его уже
   // инициализированным) — сбрасываем явно через MR.RST
+  // Трекинг сокетов — до netReset(), который их обнуляет
+  unsigned long sockSeen[MAX_SOCK_NUM] = {0};
+  uint8_t       sockPrev[MAX_SOCK_NUM] = {0};
+  uint8_t       noListen = 0;             // подряд проходов без LISTEN
+  unsigned long noListenSince = 0;        // когда слушатель впервые пропал
+  uint8_t       udpMiss = 0;              // подряд проходов без UDP-сокета
+
   void netReset() {
+    bb.netr++;                          // диагностика: сбросы чипа в /api/state
     udp.stop();
     SPI.beginTransaction(SPI_ETHERNET_SETTINGS);
     W5100.writeMR(0x80);
     SPI.endTransaction();
     delay(2);
+    memset(sockSeen, 0, sizeof(sockSeen));   // старые метки мгновенно убили бы
+    memset(sockPrev, 0, sizeof(sockPrev));   // свежие сокеты
+    noListen = 0;
+    noListenSince = 0;
+    udpMiss = 0;
     netStart();
   }
 
@@ -1295,6 +1309,7 @@
       bb.magic = BB_MAGIC;
       bb.resets = 0;
       bb.hang = ST_SETUP;
+      bb.netr = 0;
     }
     bb.stage = ST_SETUP;
     digitalWrite(SD_CS_PIN, HIGH);       // SD на шилде не должна лезть в SPI
@@ -1356,14 +1371,10 @@
   // Санитар сокетов (каждую секунду). У W5100 всего 4 сокета: зомби
   // съедают слушателя :80 → веб мёртв при живом ping. Чистим:
   //  - полузакрытые: FIN_WAIT/CLOSING/TIME_WAIT/LAST_ACK/CLOSE_WAIT — сразу;
-  //  - залёкшие: ЛЮБОЕ состояние ≠CLOSED/LISTEN/UDP старше 3с (браузер
-  //    бросил коннект и т.п.); живой запрос у нас ≤~0.5с.
-  // Эскалация: 10 проходов без слушателя или пропал UDP → сброс чипа.
-  unsigned long sockSeen[MAX_SOCK_NUM];
-  uint8_t       sockPrev[MAX_SOCK_NUM];
-  uint8_t       noListen = 0;             // подряд проходов без LISTEN
-  unsigned long noListenSince = 0;        // когда слушатель впервые пропал
-
+  //  - залёкшие: ESTABLISHED и прочие ≠CLOSED/LISTEN/UDP — старше 10с
+  //    (медленный клиент не режем; живой запрос у нас ≤~0.5с).
+  // Эскалация: 10 проходов без LISTEN или 3 прохода без UDP → сброс чипа.
+  // (Глитч-пропуск UDP раньше ронял всю сеть за один тик.)
   void sockJanitor() {
     bool haveListen = false, haveUdp = false;
     for (uint8_t i = 0; i < sockCount(); i++) {
@@ -1375,7 +1386,7 @@
       bool deadEnd = (s == SnSR::FIN_WAIT || s == SnSR::CLOSING ||
                       s == SnSR::TIME_WAIT || s == SnSR::LAST_ACK ||
                       s == SnSR::CLOSE_WAIT);
-      if (deadEnd || millis() - sockSeen[i] > 3000) {
+      if (deadEnd || millis() - sockSeen[i] > 10000) {
         SPI.beginTransaction(SPI_ETHERNET_SETTINGS);
         W5100Class::execCmdSn(i, Sock_CLOSE);  // → CLOSED, available() переслушает
         SPI.endTransaction();
@@ -1386,9 +1397,9 @@
       if (!noListenSince) noListenSince = millis();
       noListen++;
     }
-    if (noListen >= 10 || !haveUdp) {       // сброс чипа и сети
+    if (haveUdp) udpMiss = 0; else udpMiss++;
+    if (noListen >= 10 || udpMiss >= 3) {   // сброс чипа и сети
       netReset();
-      noListen = 0;
     } else if (!haveListen) server.begin(); // слушатель потерян — поднять заново
   }
 

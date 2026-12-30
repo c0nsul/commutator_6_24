@@ -1,3 +1,18 @@
+# SPEC: mega_web v5.2 — janitor по ревью #2 (30.12.2026)
+
+- `sockJanitor`: dead-end состояния (FIN_WAIT/CLOSING/TIME_WAIT/
+  LAST_ACK/CLOSE_WAIT) закрываются сразу; ESTABLISHED и прочие — только
+  старше 10с (раньше 3с резало медленных клиентов).
+- `netReset()` по UDP: 3 подряд прохода без UDP-сокета вместо одного
+  тика — глитч-проверка больше не роняет всю сеть.
+- `netReset()` обнуляет sockSeen/sockPrev/noListen/udpMiss и считает
+  себя в `bb.netr` (.noinit) → `"netr"` в `/api/state`.
+- `<a><button>` в /settings → onclick-кнопка.
+
+Протокол UDP не менялся: совместима с v4.5+.
+
+---
+
 # SPEC: mega_web v5.1 — «липкий» диапазон пира + харденинг (30.12.2026)
 
 По внешнему ревью. Главное — потеря UDP больше НЕ снимает блокировку:

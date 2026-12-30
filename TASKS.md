@@ -1,3 +1,10 @@
+# TASKS: mega_web v5.2 (30.12.2026)
+
+- [x] Janitor: dead-end сразу / ESTABLISHED 10с, udpMiss×3 → netReset
+- [x] netReset обнуляет трекинг + `bb.netr` → /api/state, кнопка-фикс, v5.2
+
+---
+
 # TASKS: mega_web v5.1 (30.12.2026)
 
 - [x] `peerAlive` + sticky `peerBand` + `peerGone` (EEPROM, /setgone)
