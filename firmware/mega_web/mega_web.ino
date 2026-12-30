@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 6.7 (30.12.2026)
+    * Версия: 6.8 (30.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -47,7 +47,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "6.7";
+    const char FW_VERSION[] = "6.8";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -147,7 +147,10 @@
     int8_t    webBand = -1;          // зарезервировано (веб-выбор диапазона отключён)
     int8_t    curBand = -1;          // эффективный диапазон (hw ? hw : web)
     int8_t    curPort = -1;          // эффективный порт
-    int8_t    holdBand = -1;         // липкий: пропали источники → держим последнюю коммутацию
+    // Липкий диапазон: пропали источники → держим последнюю коммутацию.
+    // .noinit — переживает тёплый рестарт (WDT/jmp 0); сбрасывается только
+    // выключением питания (инициализируется в setup при coldBoot).
+    int8_t    holdBand __attribute__((section(".noinit")));
     int8_t    appliedBand = -2;      // что реально включено в реле
     int8_t    appliedPort = -1;
     int8_t    peerBand = -1;         // ЛИПКИЙ: последний известный диапазон пира —
@@ -383,7 +386,8 @@
     // Источник диапазона: HW (A8–A13) — основной; DXLog CAT — когда HW нет.
     // Пропали ВСЕ источники (сеть/контроллер) → липкий holdBand: коммутация
     // сохраняется — отпускать антенные реле посреди работы опаснее,
-    // чем держать последний диапазон. Сброс — только ребутом.
+    // чем держать последний диапазон. Живёт в .noinit: переживает тёплый
+    // рестарт, сбрасывается только выключением питания.
     // int8_t effBand() { return (hwBand >= 0) ? hwBand : webBand; }
     int8_t effBand() {
       int8_t b = (hwBand >= 0) ? hwBand : catBand;
@@ -750,7 +754,9 @@
                 // ПК: «диапазон» по центру шапки, «2 место» ниже; мобильная — как была
                 "@media(min-width:700px){"
                 ".top{position:relative}"
-                ".cur{position:absolute;left:50%;transform:translateX(-50%);top:0}"
+                // .top .cur — только «диапазон:» в шапке; без .top правило
+                // съезжало и активный пункт меню (.menu a.cur) — десктоп-баг
+                ".top .cur{position:absolute;left:50%;transform:translateX(-50%);top:0}"
                 ".peer{margin-top:58px}}"
                 "</style></head><body>"));
 
@@ -1564,6 +1570,7 @@
         return sendJson(c, "200 OK", buf);
       }
       if (strcmp(path, "/reboot") == 0) {
+        if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
         sendHead(c, "200 OK", "text/html; charset=utf-8");
         c.print(F("<meta charset=utf-8><body style='background:#222;color:#eee;"
                   "font-family:sans-serif;text-align:center'><h3>Rebooting...</h3>"));
@@ -1613,7 +1620,8 @@
       out.send();
       client.stop();
       if (!quiet)
-        logEv('h', req[0] == 'G' ? req[5] : req[0], 0);   // отработал до конца
+        // «GET /» — req[5] уже '\0' (там был пробел) → пишем '/'
+        logEv('h', req[0] == 'G' ? (req[5] ? req[5] : '/') : req[0], 0);
 
       if (rebootPending) {
         delay(200);
@@ -1780,6 +1788,7 @@
         bb.resets = 0;
         bb.hang = ST_SETUP;
         bb.netr = 0;
+        holdBand = -1;                 // .noinit при холодном старте — мусор
       }
       bb.stage = ST_SETUP;
       if (coldBoot) {                      // лог с прошлого включения не нужен
@@ -1801,8 +1810,10 @@
       hwCandidate = hwBand;                  // шум скорректирует pollInputs за ~30 мс)
       // Холодный старт — реле НЕ зажигаем сразу: ждём пакет пира ≤2с,
       // иначе обе платы успевают включить один диапазон до первого UDP.
-      // Тёплый рестарт (jmp 0) — keepPin как раньше, реле не отпускает.
-      uint8_t keepPin = (!coldBoot && hwBand >= 0) ? relayPin(hwBand, lastPort[hwBand]) : 0;
+      // Тёплый рестарт (jmp 0) — keepPin держит реле: по hwBand, а если его
+      // нет — по holdBand из .noinit (липкая коммутация пережила рестарт).
+      int8_t kb = coldBoot ? (int8_t)-1 : (hwBand >= 0 ? hwBand : holdBand);
+      uint8_t keepPin = (kb >= 0) ? relayPin(kb, lastPort[kb]) : 0;
       for (uint8_t p = RELAY_FIRST; p <= RELAY_LAST; p++) {
         // keepPin: digitalWrite(LOW) до OUTPUT — реле включается сразу при
         // установке OUTPUT (микросекунды). Это ПЛАНИРУЕМОЕ включение, не щелчок.
@@ -1812,15 +1823,15 @@
       for (uint8_t i = 0; i < BANK_COUNT; i++) {
         // BANK — HIGH-активные выходные реле диапазона: при тёплом рестарте
         // держим активный, остальные LOW (off). Холодный старт — все off.
-        bool on = (!coldBoot && i < BAND_COUNT && (int8_t)i == hwBand);
+        bool on = ((int8_t)i == kb);        // kb=-1 при холодном → все off
         digitalWrite(BANK_MAP[i], on ? HIGH : LOW);
         pinMode(BANK_MAP[i], OUTPUT);
       }
       // applied* = реальное состояние пинов: при тёплом рестарте keepPin
       // уже держит реле → syncRelays не дёргает; при холодном всё выкл →
       // -1, чтобы после окна ожидания пира реле реально включилось.
-      appliedBand = coldBoot ? -1 : hwBand;
-      appliedPort = (hwBand >= 0) ? (int8_t)lastPort[hwBand] : (int8_t)-1;
+      appliedBand = kb;   // -1 → после окна ожидания пира реле включится заново
+      appliedPort = (kb >= 0) ? (int8_t)lastPort[kb] : (int8_t)-1;
 
       Serial.begin(115200);
       Serial.print(F("mega_web v"));
