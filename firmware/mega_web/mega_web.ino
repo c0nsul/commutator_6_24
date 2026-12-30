@@ -1,6 +1,6 @@
   /*
   * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-  * Версия: 5.5 (30.12.2026)
+  * Версия: 5.6 (30.12.2026)
   * ---------------------------------------------------------------
   * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
   * Различие — только настройки в EEPROM (страница /settings).
@@ -44,7 +44,7 @@
   #include <EEPROM.h>
   #include <avr/wdt.h>
 
-  const char FW_VERSION[] = "5.5";
+  const char FW_VERSION[] = "5.6";
 
   // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -174,6 +174,7 @@
   uint8_t       catDrops   = 0;       // пакеты не с catIP (диагностика)
   IPAddress     catIP;                // фильтр источника; 0.0.0.0 = любой
   IPAddress     catLastFrom;          // откуда пришёл последний пакет
+  bool          catSockDead = false;  // janitor: CAT-сокет переоткрывался
   bool      rebootPending = false; // /reboot: jmp 0 после отправки ответа
   bool          beat     = false;  // мигающая * на LCD
   unsigned long lastBeat = 0;
@@ -462,7 +463,8 @@
     if (txHold) return 423;                    // TX — управление заморожено
     int8_t src = effBand();                    // источник: HW или DXLog CAT
     if (band != src) return 423;               // иной диапазон сменить нельзя —
-    if (band == peerBand) return 409;          // занято пиром (src<0 тоже → 423)
+    // занято пиром — как в bandConflict(): peerGone при офлайне снимает
+    if (band == peerBand && !(peerGone && !peerAlive)) return 409;
 
     /* ВЕБ-ВЫБОР ДИАПАЗОНА ОТКЛЮЧЁН — нет аппаратных средств смены диапазона,
       его задаёт контроллер 6×2. Оставлено на случай расширения:
@@ -998,6 +1000,7 @@
         logEv('c', (int8_t)from[3], 0);
         continue;
       }
+      if (!strstr(buf, "RadioInfo")) continue;   // чужой UDP на :12060 — не CAT
       lastCatRx = millis();
       catLastFrom = from;
       if (!catActive) { catActive = true; logEv('C', -1, 1); stateVer++; lcdDirty = true; }
@@ -1160,7 +1163,7 @@
               "<h3>DEBUG LOG <span id=st></span></h3><div id=alive></div>"
               "<table id=log></table>"
               "<div class=lg>H=HTTP запрос(1-я буква пути,IP) h=ответ отправлен "
-              "S=сокет убит(индекс,статус hex) N=сеть(0=netReset,1=server.begin) "
+              "S=сокет убит(индекс,статус hex) N=сеть(0=netReset,1=begin,2=CAT-sock) "
               "P=пир(диапазон,1=жив/0=lost) W=HW-диапазон R=реле(band,port) "
               "T=тест p=UDP-отправка не удалась B=boot(1=холод) X=рестарт(этап) "
               "C=CAT(band/9=TX,1=жив/0=lost) c=чужой UDP(октет IP)</div>"
@@ -1642,12 +1645,16 @@
   // (Глитч-пропуск UDP раньше ронял всю сеть за один тик.)
   void sockJanitor() {
     bool haveListen = false;
-    uint8_t udpCount = 0;                     // peer :8888 + CAT :12060
+    uint8_t udpPeer = 0, udpCat = 0;          // UDP-сокеты различаем по SnPORT
     for (uint8_t i = 0; i < sockCount(); i++) {
       uint8_t s = EthernetClient(i).status();   // SnSR через friend-доступ клиента
       if (s != sockPrev[i]) { sockPrev[i] = s; sockSeen[i] = millis(); }
       if (s == SnSR::LISTEN) { haveListen = true; continue; }
-      if (s == SnSR::UDP) { udpCount++; continue; }       // UDP-каналы
+      if (s == SnSR::UDP) {                     // каналы пира и CAT
+        uint16_t p = W5100.readSnPORT(i);
+        if (p == PEER_PORT) udpPeer++; else if (p == CAT_PORT) udpCat++;
+        continue;
+      }
       if (s == SnSR::CLOSED) continue;
       bool deadEnd = (s == SnSR::FIN_WAIT || s == SnSR::CLOSING ||
                       s == SnSR::TIME_WAIT || s == SnSR::LAST_ACK ||
@@ -1664,7 +1671,12 @@
       if (!noListenSince) noListenSince = millis();
       noListen++;
     }
-    if (udpCount >= 2) udpMiss = 0; else udpMiss++;   // оба UDP должны жить
+    if (udpPeer) udpMiss = 0; else udpMiss++;      // пир — критичный канал
+    // CAT — опциональный: сокет слетел → просто переоткрываем, сеть не роняем
+    if (!udpCat) {
+      catUdp.begin(CAT_PORT);
+      if (!catSockDead) { catSockDead = true; logEv('N', 2, 0); }
+    } else catSockDead = false;
     if (noListen >= 10 || udpMiss >= 3) {   // сброс чипа и сети
       logEv('N', 0, noListen + udpMiss);
       netReset();
