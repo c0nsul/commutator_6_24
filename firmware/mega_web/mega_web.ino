@@ -1,6 +1,6 @@
   /*
   * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-  * Версия: 5.4 (30.12.2026)
+  * Версия: 5.5 (30.12.2026)
   * ---------------------------------------------------------------
   * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
   * Различие — только настройки в EEPROM (страница /settings).
@@ -44,7 +44,7 @@
   #include <EEPROM.h>
   #include <avr/wdt.h>
 
-  const char FW_VERSION[] = "5.4";
+  const char FW_VERSION[] = "5.5";
 
   // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -89,6 +89,14 @@
 
   // Обмен между платами — UDP: без соединений, нечему взаимно ждать
   const uint16_t     PEER_PORT        = 8888;
+  // CAT: DXLog RadioInfo broadcast — запасной источник диапазона + частота/TX
+  const uint16_t     CAT_PORT         = 12060;
+  const uint16_t     CAT_TIMEOUT      = 5000;  // без пакетов 5с → CAT нет
+  // Частоты диапазонов в Гц (порядок = BAND_NAMES) для freq → band
+  const uint32_t FREQ_LO[BAND_COUNT] = {1800000, 3500000, 7000000,
+                                        14000000, 21000000, 28000000};
+  const uint32_t FREQ_HI[BAND_COUNT] = {2000000, 3800000, 7350000,
+                                        14350000, 21450000, 29700000};
   const uint16_t     PEER_SEND_MS     = 300;   // период, когда пир слышен
   const uint16_t     PEER_SEND_OFF_MS = 2000;  // пира нет: ARP блокирует ~0.4с
   const uint32_t     PEER_LOST_MS     = 5000;  // нет пакетов → peerAlive=false
@@ -124,6 +132,7 @@
   const uint16_t EE_MAC      = 18;
   const uint16_t EE_LABELS   = 24;
   const uint16_t EE_GONE     = 408;   // = EE_LABELS + BAND*PORT*LABEL_LEN
+  const uint16_t EE_CAT      = 412;   // catIP: источник DXLog (4 байта)
   const uint8_t  LABEL_LEN   = 16;   // 15 символов + '\0'
 
   // ------------------------- СОСТОЯНИЕ -------------------------
@@ -154,6 +163,17 @@
   unsigned long lastPeerTx = 0;
   uint8_t       udpMiss    = 0;   // подряд проходов janitor без UDP-сокета
   EthernetUDP   udp;
+  // CAT (DXLog broadcast :12060): частота → диапазон (когда HW молчит),
+  // статус TX → заморозка коммутации
+  EthernetUDP   catUdp;
+  uint32_t      catFreqHz  = 0;
+  int8_t        catBand    = -1;
+  bool          catActive  = false;
+  bool          txHold     = false;   // TX: управление коммутацией запрещено,
+  unsigned long lastCatRx  = 0;       // реле держат текущее состояние до RX
+  uint8_t       catDrops   = 0;       // пакеты не с catIP (диагностика)
+  IPAddress     catIP;                // фильтр источника; 0.0.0.0 = любой
+  IPAddress     catLastFrom;          // откуда пришёл последний пакет
   bool      rebootPending = false; // /reboot: jmp 0 после отправки ответа
   bool          beat     = false;  // мигающая * на LCD
   unsigned long lastBeat = 0;
@@ -265,6 +285,7 @@
     for (uint8_t i = 0; i < 4; i++) {
       EEPROM.update(EE_IP + i, myIP[i]);
       EEPROM.update(EE_PEER + i, peerIP[i]);
+      EEPROM.update(EE_CAT + i, catIP[i]);
     }
     for (uint8_t i = 0; i < 6; i++) EEPROM.update(EE_MAC + i, mac[i]);
     for (uint8_t b = 0; b < BAND_COUNT; b++)
@@ -280,6 +301,7 @@
     for (uint8_t i = 0; i < BAND_COUNT; i++) lastPort[i] = 0;
     myIP   = IPAddress(0, 0, 0, 0);      // 0.0.0.0 → fallback 192.168.0.10
     peerIP = FALLBACK_PEER;
+    catIP  = IPAddress(0, 0, 0, 0);      // 0.0.0.0 → CAT принимаем с любого
     genMac();
     memset(labels, 0, sizeof(labels));
     peerGone = false;
@@ -301,7 +323,9 @@
     for (uint8_t i = 0; i < 4; i++) {
       myIP[i]   = EEPROM.read(EE_IP + i);
       peerIP[i] = EEPROM.read(EE_PEER + i);
+      catIP[i]  = EEPROM.read(EE_CAT + i);
     }
+    if (catIP[0] == 255) catIP = IPAddress(0, 0, 0, 0);   // EEPROM не писали
     for (uint8_t i = 0; i < 6; i++) mac[i] = EEPROM.read(EE_MAC + i);
     if (mac[0] != 0x02 || mac[1] != 0xDE || mac[2] != 0xAD) {   // мусор → новый MAC
       genMac();
@@ -325,6 +349,7 @@
     for (uint8_t i = 0; i < 4; i++) {
       EEPROM.update(EE_IP + i, myIP[i]);
       EEPROM.update(EE_PEER + i, peerIP[i]);
+      EEPROM.update(EE_CAT + i, catIP[i]);
     }
   }
 
@@ -332,12 +357,27 @@
 
   void allRelaysOff() {
     for (uint8_t p = RELAY_FIRST; p <= RELAY_LAST; p++) digitalWrite(p, HIGH);
-    for (uint8_t i = 0; i < BANK_COUNT; i++) digitalWrite(BANK_MAP[i], HIGH);
+    // BANK A0–A7 — HIGH-активные выходные реле (плата диапазонов) → LOW = off
+    for (uint8_t i = 0; i < BANK_COUNT; i++) digitalWrite(BANK_MAP[i], LOW);
   }
 
-  // Диапазон задаётся ТОЛЬКО аппаратно (A8–A13). Веб-выбор отключён:
+  // Выходные реле диапазона (A0–A5): активный HIGH, один из шести —
+  // аппаратный сигнал диапазона для внешней платы реле. Дёргаются только
+  // из syncRelays → TX-заморозка и тест реле их не трогают.
+  void driveBandOut(int8_t b) {
+    for (uint8_t i = 0; i < BAND_COUNT; i++)
+      digitalWrite(BANK_MAP[i], (int8_t)i == b ? HIGH : LOW);
+  }
+
+  int8_t freqToBand(uint32_t hz) {
+    for (uint8_t i = 0; i < BAND_COUNT; i++)
+      if (hz >= FREQ_LO[i] && hz <= FREQ_HI[i]) return (int8_t)i;
+    return -1;
+  }
+
+  // Источник диапазона: HW (A8–A13) — основной; DXLog CAT — когда HW нет.
   // int8_t effBand() { return (hwBand >= 0) ? hwBand : webBand; }
-  int8_t effBand() { return hwBand; }
+  int8_t effBand() { return (hwBand >= 0) ? hwBand : catBand; }
 
   // Конфликт: аппаратная команда ведёт на диапазон, занятый пиром.
   // Аппаратно ничего не делаем — ждём реакции оператора (веб-баннер +
@@ -346,8 +386,14 @@
   // молчащий пир мог продолжать работать). Снимается возвратом пира или
   // осознанным peerGone (чекбокс в /settings — «второй мозг выключен»).
   bool bandConflict() {
-    if (hwBand < 0 || hwBand != peerBand) return false;
+    int8_t eb = effBand();
+    if (eb < 0 || eb != peerBand) return false;
     return !(peerGone && !peerAlive);
+  }
+
+  // HW и DXLog CAT не согласны — диагностический флаг (управление по HW)
+  bool catMismatch() {
+    return hwBand >= 0 && catActive && catBand >= 0 && catBand != hwBand;
   }
 
   // Применяет (band, port) к реле, если изменилось
@@ -369,9 +415,14 @@
     int8_t rb = nb, rp = np;
     if (bandConflict()) { rb = -1; rp = -1; }    // КАТЕГОРИЧЕСКИ: диапазон занят
                                               // пиром — наши реле НЕ коммутируем
+    // TX: полная заморозка — реле (включая выход диапазона) держат текущее
+    // состояние, пока трансивер не вернётся в RX. Защита от дурака:
+    // никто и ничто не щёлкает антенными реле под излучением.
+    if (txHold && (rb != appliedBand || rp != appliedPort)) return;
     if (rb == appliedBand && rp == appliedPort) return;
     allRelaysOff();
     if (rb >= 0) digitalWrite(relayPin(rb, rp), LOW);
+    driveBandOut(rb);                          // внешний сигнал диапазона
     appliedBand = rb; appliedPort = rp;
     logEv('R', rb, rp);
     lcdDirty = true;
@@ -408,9 +459,10 @@
     if (b < -1 || b >= BAND_COUNT || p < -1 || p >= PORT_COUNT) return 400;
     int8_t band = (b >= 0) ? (int8_t)b : curBand;
     if (band < 0 || band >= BAND_COUNT) return 400;
-    if (hwBand >= 0 && band != hwBand) return 423;   // диапазон задан аппаратно
-    if (hwBand < 0) return 423;                      // нет HW-сигнала — выбирать нечего
-    if (band == peerBand) return 409;                // занято пиром
+    if (txHold) return 423;                    // TX — управление заморожено
+    int8_t src = effBand();                    // источник: HW или DXLog CAT
+    if (band != src) return 423;               // иной диапазон сменить нельзя —
+    if (band == peerBand) return 409;          // занято пиром (src<0 тоже → 423)
 
     /* ВЕБ-ВЫБОР ДИАПАЗОНА ОТКЛЮЧЁН — нет аппаратных средств смены диапазона,
       его задаёт контроллер 6×2. Оставлено на случай расширения:
@@ -517,15 +569,17 @@
     c.println();
   }
 
-  void buildState(char* b, uint8_t n) {
+  void buildState(char* b, uint16_t n) {
     // Сырые статусы аппаратных сокетов (SnSR hex) — видно зомби вживую
     char sk[2 * MAX_SOCK_NUM + 1] = {0};
     for (uint8_t i = 0; i < sockCount(); i++)
       snprintf(sk + 2 * i, 3, "%02x", EthernetClient(i).status());
-    snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"pa\":%d,\"hears\":%d,\"hw\":%d,\"hs\":%d,\"sk\":\"%s\",\"up\":%lu,\"rst\":%u,\"hang\":\"%s\",\"netr\":%u,\"ver\":%u,\"fw\":\"%s\"}",
+    snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"pa\":%d,\"hears\":%d,\"hw\":%d,\"hs\":%d,\"sk\":\"%s\",\"up\":%lu,\"rst\":%u,\"hang\":\"%s\",\"netr\":%u,\"ver\":%u,\"fw\":\"%s\",\"ca\":%d,\"cb\":%d,\"cf\":%lu,\"cd\":%u,\"txh\":%d,\"ms\":%d}",
             curBand, curPort, peerBand, peerPort, peerAlive ? 1 : 0, peerHearsUs ? 1 : 0,
             hwBand >= 0 ? 1 : 0, Ethernet.hardwareStatus(), sk, millis() / 1000,
-            bb.resets, hangName(), bb.netr, stateVer, FW_VERSION);
+            bb.resets, hangName(), bb.netr, stateVer, FW_VERSION,
+            catActive ? 1 : 0, catBand, (unsigned long)catFreqHz,
+            catDrops, txHold ? 1 : 0, catMismatch() ? 1 : 0);
   }
 
   // ------------------------- ПАРСИНГ ЗАПРОСА -------------------------
@@ -633,6 +687,7 @@
               ".off{background:#555;color:#ccc}"
               ".on{background:#28a428;color:#fff}"
               ".busy{background:#a33;color:#fff}"
+              ".sq.dis{background:#555;color:#ccc;opacity:.5}"   // TX-заморозка
               ".ports{display:flex;gap:8px;flex-wrap:wrap}"
               ".pwrap{flex:1 1 0;min-width:72px;text-align:center}"
               ".port{width:100%;padding:18px 6px;border-radius:10px;font-size:18px;"
@@ -689,18 +744,34 @@
       c.print(F(" <b style='color:#da6'>(нас не слышит)</b>"));
     if (hwBand >= 0) c.print(F(" | диапазон: HW"));
     else c.print(F(" | <b style='color:#da6'>нет HW-сигнала</b>"));
+    if (catActive) {
+      if (catFreqHz) {
+        snprintf(buf, sizeof(buf), " | %lu.%03lu MHz",
+                 (unsigned long)(catFreqHz / 1000000),
+                 (unsigned long)(catFreqHz % 1000000 / 1000));
+        c.print(buf);
+      }
+      if (catMismatch()) c.print(F(" <b style='color:#d66'>HW≠CAT!</b>"));
+      else if (hwBand < 0) c.print(F(" <b style='color:#6d6'>(DXLog)</b>"));
+      // Статус трансивера: зелёный RX = можно коммутировать, красный TX =
+      // полная заморозка (кнопки портов disabled, /set → 423)
+      c.print(txHold ? F(" <b style='color:#f44'>TX</b>")
+                     : F(" <b style='color:#4d4'>RX</b>"));
+    }
     c.print(F("</div>"));
 
     // Место под варнинг: конфликт = HW-команда на занятый диапазон
     bool conflict = bandConflict();
     if (conflict) c.print(F("<div class=warn>ДИАПАЗОН ЗАНЯТ!!!!!</div>"));
+    if (txHold) c.print(F("<div class=warn>TX — КОММУТАЦИЯ ЗАМОРОЖЕНА</div>"));
 
     // Диапазоны — цветные квадраты (индикаторы, выбор только аппаратно)
     c.print(F("<div class=lbl>Диапазоны:</div><div class=bands>"));
     for (uint8_t ui = 0; ui < BAND_COUNT; ui++) {
       uint8_t b = BAND_UI_ORDER[ui];
       c.print(F("<div class='sq "));
-      c.print(b == peerBand ? F("busy") : (b == curBand ? F("on") : F("off")));
+      c.print(txHold ? F("dis") : b == peerBand ? F("busy")
+                      : (b == curBand ? F("on") : F("off")));
       c.print(F("'>"));
       c.print(BAND_NAMES[b]);
       c.print(F("</div>"));
@@ -719,7 +790,7 @@
                     p == (uint8_t)appliedPort);
         c.print(F("<div class=pwrap><button class='port "));
         c.print(act ? F("on") : F("off"));
-        if (conflict) {
+        if (conflict || txHold) {
           c.print(F(" dis' disabled>"));
         } else {
           snprintf(buf, sizeof(buf),
@@ -797,6 +868,10 @@
               "<form action='/setpeer'>IP второго мозга: "));
     ipInputs(c, "a", peerIP);
     c.print(F(" <button>Сохранить</button></form>"
+              "<form action='/setcat'>CAT IP (DXLog): "));
+    ipInputs(c, "a", catIP);
+    c.print(F(" <button>Сохранить</button></form>"
+              "<div class=note>0.0.0.0 = принимать DXLog от любого адреса</div>"
               "<form action='/setgone'><label>"
               "<input type=checkbox name=on value=1"));
     c.print(peerGone ? " checked" : "");
@@ -903,6 +978,60 @@
     peerSend();
   }
 
+  // ------------------------- CAT: DXLog UDP :12060 -------------------------
+  // RadioInfo XML: <Freq> (единицы 0.1 Гц) → диапазон, <isTransmitting> →
+  // TX-заморозка. Принимаем только с catIP (0.0.0.0 = любой источник).
+  // Чужие пакеты на порту — лог 'c' с последним октетом IP: сразу видно,
+  // почему «частота не появляется».
+
+  void catReceive() {
+    for (uint8_t k = 0; k < 4; k++) {
+      int n = catUdp.parsePacket();
+      if (n <= 0) return;
+      char buf[352];
+      int len = catUdp.read(buf, sizeof(buf) - 1);
+      if (len <= 0) continue;
+      buf[len] = 0;
+      IPAddress from = catUdp.remoteIP();
+      if (catIP[0] && from != catIP) {
+        if (catDrops < 255) catDrops++;
+        logEv('c', (int8_t)from[3], 0);
+        continue;
+      }
+      lastCatRx = millis();
+      catLastFrom = from;
+      if (!catActive) { catActive = true; logEv('C', -1, 1); stateVer++; lcdDirty = true; }
+      char* f = strstr(buf, "<Freq>");
+      if (f) {
+        catFreqHz = (uint32_t)atol(f + 6) * 10;    // DXLog: единицы 0.1 Гц
+        int8_t nb = freqToBand(catFreqHz);
+        if (nb != catBand) {
+          catBand = nb;
+          logEv('C', nb, 1);
+          stateVer++; lcdDirty = true;
+        }
+      }
+      char* t = strstr(buf, "Transmitting>");      // isTransmitting/IsTransmitting
+      if (t) {
+        bool tx = (strncmp(t + 13, "True", 4) == 0);
+        if (tx != txHold) {
+          txHold = tx;
+          logEv('C', 9, tx ? 1 : 0);
+          stateVer++; lcdDirty = true;
+        }
+      }
+    }
+  }
+
+  void pollCat() {
+    catReceive();
+    if (catActive && millis() - lastCatRx > CAT_TIMEOUT) {
+      catActive = false; catBand = -1; catFreqHz = 0; txHold = false;
+      logEv('C', 0, 0);
+      stateVer++; lcdDirty = true;
+    }
+  }
+
   // ------------------------- ТЕСТ СВЯЗИ (/testpeer) -------------------------
 
   void testPeer(Print &c) {
@@ -1007,7 +1136,7 @@
 
   // Один запрос = наш state + пир (band/port из последнего UDP-пакета).
   void doubleState(Print &c) {
-    char ub[220], out[300];
+    char ub[300], out[380];
     buildState(ub, sizeof(ub));
     snprintf(out, sizeof(out),
              "{\"us\":%s,\"peer\":{\"band\":%d,\"port\":%d,\"ok\":%s}}",
@@ -1033,11 +1162,12 @@
               "<div class=lg>H=HTTP запрос(1-я буква пути,IP) h=ответ отправлен "
               "S=сокет убит(индекс,статус hex) N=сеть(0=netReset,1=server.begin) "
               "P=пир(диапазон,1=жив/0=lost) W=HW-диапазон R=реле(band,port) "
-              "T=тест p=UDP-отправка не удалась B=boot(1=холод) X=рестарт(этап)</div>"
+              "T=тест p=UDP-отправка не удалась B=boot(1=холод) X=рестарт(этап) "
+              "C=CAT(band/9=TX,1=жив/0=lost) c=чужой UDP(октет IP)</div>"
               "<div><a href='/settings' style='color:#8af'>← Настройки</a></div>"
               "<script>var T={'H':'HTTP req','h':'HTTP ok','S':'sock kill',"
               "'N':'net','P':'peer','W':'HW band','R':'relay','T':'test',"
-              "'p':'UDP fail','B':'boot','X':'restart'};"
+              "'p':'UDP fail','B':'boot','X':'restart','C':'CAT','c':'CAT drop'};"
               "function poll(){fetch('/debuglog').then(function(r){return r.json()})"
               ".then(function(j){"
               "document.getElementById('alive').innerHTML='up:'+j.up+'s rst:'+j.rst"
@@ -1058,13 +1188,16 @@
     for (uint8_t i = 0; i < sockCount(); i++)
       snprintf(sk + 2 * i, 3, "%02x", EthernetClient(i).status());
     sendHead(c, "200 OK", "application/json");
-    char buf[96];
+    char buf[112];
     snprintf(buf, sizeof(buf),
             "{\"up\":%lu,\"rst\":%u,\"netr\":%u,\"sk\":\"%s\",\"pa\":%d,"
-            "\"miss\":%u,\"tx\":%lu,\"rx\":%lu,\"ev\":[",
+            "\"miss\":%u,\"tx\":%lu,\"rx\":%lu,\"cf\":%lu,\"txh\":%d,"
+            "\"cip\":%u,\"cd\":%u,\"ev\":[",
             millis() / 1000, bb.resets, bb.netr, sk, peerAlive ? 1 : 0,
             udpMiss,
-            (millis() - lastPeerTx) / 1000, (millis() - lastPeerRx) / 1000);
+            (millis() - lastPeerTx) / 1000, (millis() - lastPeerRx) / 1000,
+            (unsigned long)catFreqHz, txHold ? 1 : 0,
+            catLastFrom[3], catDrops);
     c.print(buf);
     bool first = true;
     for (uint8_t k = 0; k < EV_N; k++) {
@@ -1091,7 +1224,7 @@
     }
     if (strncmp(path, "/api/state", 10) == 0 && (path[10] == 0 || path[10] == '?')) {
       if (!rateOk(rip, RL_C_API, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
-      char b[220];
+      char b[300];
       buildState(b, sizeof(b));
       return sendJson(c, "200 OK", b);
     }
@@ -1107,7 +1240,8 @@
       switch (doSelect(b, p)) {
         case 200: return redirect(c, "/");
         case 409: return sendErr(c, "409 Conflict", "Диапазон занят другим оператором");
-        case 423: return sendErr(c, "423 Locked", "Диапазон задан аппаратно (6x2)");
+        case 423: return sendErr(c, "423 Locked", txHold ? "TX — коммутация заморожена"
+                                                        : "Диапазон задаёт трансивер");
         default:  return sendErr(c, "400 Bad Request", "Некорректный запрос");
       }
     }
@@ -1149,6 +1283,15 @@
       peerIP = nip;
       saveNet();
       peerForget();
+      return redirect(c, "/settings");
+    }
+    if (strncmp(path, "/setcat?", 8) == 0) {
+      if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+      IPAddress nip;
+      if (!parseQuad(path, nip))
+        return sendErr(c, "400 Bad Request", "Некорректный IP");
+      catIP = nip;                         // 0.0.0.0 разрешён = любой источник
+      saveNet();
       return redirect(c, "/settings");
     }
     if (strncmp(path, "/setgone?", 9) == 0) {
@@ -1199,8 +1342,12 @@
         return sendJson(c, "200 OK", "{\"ok\":false}");
       uint8_t pin = (i < 24) ? (uint8_t)(RELAY_FIRST + i)
                              : BANK_MAP[i - 24];  // 1–24: D22+i; 25–32: A0–A7
-      bool on = (v >= 0) ? (v == 1) : (digitalRead(pin) != LOW);
-      digitalWrite(pin, on ? LOW : HIGH);
+      // Уровни разные: антенные реле — LOW-активные, BANK — HIGH-активные
+      bool on = (v >= 0) ? (v == 1)
+                         : (i < 24 ? digitalRead(pin) != LOW
+                                   : digitalRead(pin) == HIGH);
+      if (i < 24) digitalWrite(pin, on ? LOW : HIGH);
+      else        digitalWrite(pin, on ? HIGH : LOW);
       testModeUntil = millis() + TEST_MODE_MS;    // активность продлевает тест
       snprintf(buf, sizeof(buf), "{\"ok\":true,\"i\":%d,\"on\":%d}", i, on ? 1 : 0);
       return sendJson(c, "200 OK", buf);
@@ -1218,7 +1365,7 @@
       for (uint8_t i = 0; i < 24; i++)
         if (digitalRead(RELAY_FIRST + i) == LOW) m |= 1UL << i;
       for (uint8_t i = 0; i < BANK_COUNT; i++)
-        if (digitalRead(BANK_MAP[i]) == LOW) m |= 1UL << (24 + i);
+        if (digitalRead(BANK_MAP[i]) == HIGH) m |= 1UL << (24 + i);  // HIGH-актив.
       snprintf(buf, sizeof(buf), "{\"ok\":true,\"t\":%d,\"m\":\"%08lx\"}",
               testMode ? 1 : 0, m);
       return sendJson(c, "200 OK", buf);
@@ -1327,8 +1474,12 @@
     }
     char l1[20], l2[20];
     if (curBand >= 0) {
-      if (hwBand >= 0) snprintf(l1, sizeof(l1), "BAND: %s", BAND_NAMES[curBand]);
-      else             snprintf(l1, sizeof(l1), "BAND:%s WEB", BAND_NAMES[curBand]);
+      // Маркер источника/состояния: CAT — диапазон из DXLog (нет HW),
+      // ! — HW и CAT не согласны, TX — коммутация заморожена передачей
+      const char* mk = txHold ? " TX"
+                     : (hwBand < 0 && catBand >= 0) ? " CAT"
+                     : catMismatch() ? " !" : "";
+      snprintf(l1, sizeof(l1), "BAND:%s%s", BAND_NAMES[curBand], mk);
       if (bandConflict()) {
         snprintf(l2, sizeof(l2), "BAND ERROR");
       } else if (labels[curBand][curPort][0]) {
@@ -1336,10 +1487,18 @@
       } else {
         snprintf(l2, sizeof(l2), "PORT %u", curPort + 1);
       }
+      // Частота из DXLog в конце строки: "ANT1 14.202" (МГц.кГц)
+      if (!bandConflict() && catActive && catFreqHz) {
+        char tail[12];
+        snprintf(tail, sizeof(tail), " %lu.%03lu",
+                 (unsigned long)(catFreqHz / 1000000),
+                 (unsigned long)(catFreqHz % 1000000 / 1000));
+        strncat(l2, tail, sizeof(l2) - strlen(l2) - 1);
+      }
     } else {
-      // Нет входов от 6×2: строка 1 = причина + версия, строка 2 = IP
+      // Нет ни HW, ни CAT: строка 1 = причина + версия, строка 2 = IP
       IPAddress lip = Ethernet.localIP();
-      snprintf(l1, sizeof(l1), "NO BAND v%s", FW_VERSION);
+      snprintf(l1, sizeof(l1), "%sNO BAND v%s", txHold ? "TX " : "", FW_VERSION);
       snprintf(l2, sizeof(l2), "%u.%u.%u.%u", lip[0], lip[1], lip[2], lip[3]);
     }
     lcdTop(l1);
@@ -1354,6 +1513,7 @@
     Ethernet.setRetransmissionTimeout(NET_RTR_MS);
     Ethernet.setRetransmissionCount(NET_RCR);
     udp.begin(PEER_PORT);
+    catUdp.begin(CAT_PORT);                    // DXLog broadcast :12060
     server.begin();
   }
 
@@ -1367,6 +1527,7 @@
   void netReset() {
     bb.netr++;                          // диагностика: сбросы чипа в /api/state
     udp.stop();
+    catUdp.stop();
     SPI.beginTransaction(SPI_ETHERNET_SETTINGS);
     W5100.writeMR(0x80);
     SPI.endTransaction();
@@ -1435,7 +1596,10 @@
       pinMode(p, OUTPUT);
     }
     for (uint8_t i = 0; i < BANK_COUNT; i++) {
-      digitalWrite(BANK_MAP[i], HIGH);
+      // BANK — HIGH-активные выходные реле диапазона: при тёплом рестарте
+      // держим активный, остальные LOW (off). Холодный старт — все off.
+      bool on = (!coldBoot && i < BAND_COUNT && (int8_t)i == hwBand);
+      digitalWrite(BANK_MAP[i], on ? HIGH : LOW);
       pinMode(BANK_MAP[i], OUTPUT);
     }
     // applied* = реальное состояние пинов: при тёплом рестарте keepPin
@@ -1477,12 +1641,13 @@
   // Эскалация: 10 проходов без LISTEN или 3 прохода без UDP → сброс чипа.
   // (Глитч-пропуск UDP раньше ронял всю сеть за один тик.)
   void sockJanitor() {
-    bool haveListen = false, haveUdp = false;
+    bool haveListen = false;
+    uint8_t udpCount = 0;                     // peer :8888 + CAT :12060
     for (uint8_t i = 0; i < sockCount(); i++) {
       uint8_t s = EthernetClient(i).status();   // SnSR через friend-доступ клиента
       if (s != sockPrev[i]) { sockPrev[i] = s; sockSeen[i] = millis(); }
       if (s == SnSR::LISTEN) { haveListen = true; continue; }
-      if (s == SnSR::UDP) { haveUdp = true; continue; }   // канал пира
+      if (s == SnSR::UDP) { udpCount++; continue; }       // UDP-каналы
       if (s == SnSR::CLOSED) continue;
       bool deadEnd = (s == SnSR::FIN_WAIT || s == SnSR::CLOSING ||
                       s == SnSR::TIME_WAIT || s == SnSR::LAST_ACK ||
@@ -1499,7 +1664,7 @@
       if (!noListenSince) noListenSince = millis();
       noListen++;
     }
-    if (haveUdp) udpMiss = 0; else udpMiss++;
+    if (udpCount >= 2) udpMiss = 0; else udpMiss++;   // оба UDP должны жить
     if (noListen >= 10 || udpMiss >= 3) {   // сброс чипа и сети
       logEv('N', 0, noListen + udpMiss);
       netReset();
@@ -1544,6 +1709,7 @@
     for (uint8_t k = 0; k < 4; k++) { stage(ST_HTTP); handleHttp(); }
     stage(ST_PEER);
     pollPeer();
+    pollCat();
     stage(ST_LCD);
     lcdDraw();
   }
