@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 6.6 (30.12.2026)
+    * Версия: 6.7 (30.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -47,7 +47,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "6.6";
+    const char FW_VERSION[] = "6.7";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -1253,6 +1253,7 @@
       c.print(F("<h3>DEBUG LOG <span id=st></span></h3><div id=alive></div>"
                 "<table id=log></table>"
                 "<div class=lg>H=HTTP запрос(1-я буква пути,IP) h=ответ отправлен "
+                "(фоновые опросы страниц в лог не пишутся) "
                 "S=сокет убит(индекс,статус hex) N=сеть(0=netReset,1=begin,2=CAT-sock) "
                 "P=пир(диапазон,1=жив/0=lost) W=HW-диапазон R=реле(band,port) "
                 "T=тест p=UDP-отправка не удалась B=boot(1=холод) X=рестарт(этап) "
@@ -1260,7 +1261,8 @@
                 "<script>var T={'H':'HTTP req','h':'HTTP ok','S':'sock kill',"
                 "'N':'net','P':'peer','W':'HW band','R':'relay','T':'test',"
                 "'p':'UDP fail','B':'boot','X':'restart','C':'CAT','c':'CAT drop'};"
-                "function poll(){fetch('/debuglog').then(function(r){return r.json()})"
+                "function poll(){fetch('/debuglog').then(function(r){"
+                "if(!r.ok)throw 'HTTP '+r.status;return r.json()})"
                 ".then(function(j){"
                 "document.getElementById('alive').innerHTML='up:'+j.up+'s rst:'+j.rst"
                 "+' netr:'+j.netr+' sk:'+j.sk+' pa:'+j.pa"
@@ -1269,10 +1271,11 @@
                 "var h='';for(var i=j.ev.length-1;i>=0;i--){var e=j.ev[i];"
                 "h+='<tr><td>#'+e[0]+'</td><td>'+e[1]+'s</td><td>'+e[2]+'</td><td>'+"
                 "(T[e[2]]||'')+'</td><td>'+e[3]+'</td><td>'+e[4]+'</td></tr>'}"
+                "if(!j.ev.length)h='<tr><td colspan=6>событий пока нет</td></tr>';"
                 "document.getElementById('log').innerHTML=h;"
                 "document.getElementById('st').textContent='';})"
-                ".catch(function(){document.getElementById('st').innerHTML="
-                "'<span class=dead>НЕТ СВЯЗИ — последние события выше</span>'})}"
+                ".catch(function(e){document.getElementById('st').innerHTML="
+                "'<span class=dead>НЕТ ДАННЫХ: '+e+'</span>'})}"
                 "setInterval(poll,2000);poll();</script></body></html>"));
     }
 
@@ -1295,7 +1298,9 @@
       bool first = true;
       for (uint8_t k = 0; k < EV_N; k++) {
         const Ev &e = evLog[(evHead + k) % EV_N];
-        if (!e.tag) continue;                 // хвост после cold-boot очистки
+        // пропускаем пустые и мусорные теги (.noinit от другой версии
+        // прошивки мог оставить символы " или \ → они ломали JSON)
+        if (e.tag < ' ' || e.tag > '~') continue;
         snprintf(buf, sizeof(buf), "%s[%u,%lu,\"%c\",%d,%d]", first ? "" : ",",
                 (unsigned)e.seq, (unsigned long)e.t, e.tag, (int)e.a, (int)e.b);
         c.print(buf);
@@ -1388,9 +1393,18 @@
 
     // ------------------------- HTTP МАРШРУТИЗАТОР -------------------------
 
+    // «Тихие» эндпоинты: фоновые опросы страниц НЕ логируем — иначе кольцевой
+    // лог за ~2 минуты забивается парами H/h и реальная хронология теряется.
+    bool quietPath(const char* p) {
+      return strncmp(p, "/api/", 5) == 0 || strcmp(p, "/dstate") == 0 ||
+             strcmp(p, "/debuglog") == 0 || strcmp(p, "/trelstate") == 0 ||
+             strcmp(p, "/testpeer") == 0;
+    }
+
     void route(EthernetClient &cl, Print &c, char* path) {
       IPAddress rip = cl.remoteIP();
-      logEv('H', path[0] == '/' && path[1] ? path[1] : path[0], (int8_t)rip[3]);
+      if (!quietPath(path))
+        logEv('H', path[0] == '/' && path[1] ? path[1] : path[0], (int8_t)rip[3]);
       char buf[48];
 
       if (strcmp(path, "/") == 0) {
@@ -1584,19 +1598,22 @@
       while (client.available() && (long)(millis() - dl) < 0) client.read();
 
       BufOut out(client);
+      bool quiet = false;                // фоновой опрос — не пишем H/h в лог
       if (reqLong) {
         sendErr(out, "414 URI Too Long", "Запрос длиннее 159 байт");
       } else if (strncmp(req, "GET ", 4) == 0) {
         char* path = req + 4;
         char* sp = strchr(path, ' ');
         if (sp) *sp = 0;
+        quiet = quietPath(path);
         route(client, out, path);
       } else {
         sendErr(out, "405 Method Not Allowed", "Only GET");
       }
       out.send();
       client.stop();
-      logEv('h', req[0] == 'G' ? req[5] : req[0], 0);   // запрос отработал до конца
+      if (!quiet)
+        logEv('h', req[0] == 'G' ? req[5] : req[0], 0);   // отработал до конца
 
       if (rebootPending) {
         delay(200);
