@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 6.2 (30.12.2026)
+    * Версия: 6.6 (30.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -20,9 +20,12 @@
     *   4. API: /api/band, /api/state — антифлуд по IP (429).
     *   5. /settings — смена нашего IP (EEPROM+reboot), IP пира (сразу),
     *      тест связи с пиром, Reboot (jmp 0), живой JSON наш + пира (/dstate).
-    *   6. LCD 1602: строка1 "BAND: xxM" + связь с пиром (OK / 1W — он нас не
-    *      слышит / NP — нет пира) + мигающая * (loop жив), строка2 "PORT n"
-    *      или лейбл.
+    *      /help — легенда иконок LCD и статусов. Меню наверху каждой страницы.
+    *   6. LCD 1602: строка1 "160M" (+" CAT" если диапазон из DXLog) +
+    *      фикс. блок CGRAM-иконок: кол.12 состояние (замок=TX, !=HW≠CAT,
+    *      якорь=HLD), кол.13 вышка/с-слэшем (CAT жив/мёртв), кол.14 звено
+    *      цепи/разрыв (пир; мигает = 1W — нас не слышат), кол.15 сердце
+    *      (мигает = loop жив). Строка2 "PORT n" / лейбл / IP / частота DXLog.
     *   7. Сеть: только статика — IP из EEPROM → fallback 192.168.0.10.
     *      MAC генерируется при 1-м старте и хранится в EEPROM.
     *   8. Watchdog в режиме прерывания (8 с, без аппаратного сброса): зависший
@@ -44,7 +47,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "6.2";
+    const char FW_VERSION[] = "6.6";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -675,6 +678,28 @@
 
     // ------------------------- СТРАНИЦА УПРАВЛЕНИЯ -------------------------
 
+    // Общее верхнее меню для всех страниц; cur — подсветка текущего пункта.
+    enum { MN_MAIN, MN_SET, MN_TST, MN_DBG, MN_HELP };
+    void menuItem(Print &c, uint8_t idx, uint8_t cur, const char* href,
+                  const __FlashStringHelper* label) {
+      c.print(F("<a href='"));
+      c.print(href);
+      c.print('\'');
+      if (idx == cur) c.print(F(" class=cur"));
+      c.print('>');
+      c.print(label);
+      c.print(F("</a>"));
+    }
+    void sendMenu(Print &c, uint8_t cur) {
+      c.print(F("<div class=menu>"));
+      menuItem(c, MN_MAIN, cur, "/",         F("Главная"));
+      menuItem(c, MN_SET,  cur, "/settings", F("Настройки"));
+      menuItem(c, MN_TST,  cur, "/relaytest",F("Тест реле"));
+      menuItem(c, MN_DBG,  cur, "/debug",    F("Лог"));
+      menuItem(c, MN_HELP, cur, "/help",     F("Помощь"));
+      c.print(F("</div>"));
+    }
+
     void sendMainPage(Print &c) {
       sendHead(c, "200 OK", "text/html; charset=utf-8");
       c.print(F("<!DOCTYPE html><html><head><meta charset=utf-8>"
@@ -706,10 +731,17 @@
                 ".port.on{background:#28a428;color:#fff;"
                 "box-shadow:0 0 0 2px #6d6,0 0 12px #4a4;font-weight:700}"
                 ".port.dis{cursor:not-allowed;opacity:.55}"
-                ".ed{background:none;border:0;color:#999;font-size:13px;"
-                "cursor:pointer;padding:4px}"
-                ".foot{margin-top:14px;text-align:right}"
+                // «править» опущено ниже и приглушено — чтобы не попадать
+                // туда случайно при выборе порта
+                ".ed{display:block;margin:16px auto 0;background:none;border:0;"
+                "color:#777;font-size:12px;cursor:pointer;padding:4px}"
                 "a{color:#8af;font-size:13px}"
+                // верхнее меню (общее для всех страниц)
+                ".menu{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px;"
+                "border-bottom:1px solid #444;padding-bottom:8px}"
+                ".menu a{color:#8af;text-decoration:none;font-size:15px;"
+                "padding:5px 10px;border-radius:7px}"
+                ".menu a.cur{background:#3a5;color:#fff}"
                 // Обрыв сети: баннер поверх + элементы управления гаснут
                 "#lost{display:none;position:fixed;top:0;left:0;right:0;"
                 "background:#c00;color:#fff;font-size:18px;font-weight:700;"
@@ -727,8 +759,9 @@
       // Шапка: название + IP + версия | текущий диапазон.
       // Статика — через F() в PROGMEM, snprintf только под числа:
       // так переполнение невозможно в принципе.
-      c.print(F("<div id=lost>НЕТ СВЯЗИ С УСТРОЙСТВОМ</div>"
-                "<div class=top><div><b>КОММУТАТОР</b> <span class=ip>"));
+      c.print(F("<div id=lost>НЕТ СВЯЗИ С УСТРОЙСТВОМ</div>"));
+      sendMenu(c, MN_MAIN);
+      c.print(F("<div class=top><div><b>КОММУТАТОР</b> <span class=ip>"));
       snprintf(buf, sizeof(buf), "%u.%u.%u.%u", lip[0], lip[1], lip[2], lip[3]);
       c.print(buf);
       c.print(F("</span> <span class=ver>v"));
@@ -830,9 +863,6 @@
         c.print(F("<div class=lbl>Нет активного диапазона</div>"));
       }
 
-      // Футер: ссылка на настройки
-      c.print(F("<div class=foot><a href='/settings'>Настройки</a></div>"));
-
       // Перезагрузка только при смене ver — сырые поля (sk) меняются каждый опрос
       snprintf(buf, sizeof(buf), "%u", stateVer);
       c.print(F("<script>var S="));
@@ -876,8 +906,14 @@
                 "#lost{display:none;position:fixed;top:0;left:0;right:0;"
                 "background:#c00;color:#fff;font-size:18px;font-weight:700;"
                 "padding:10px;z-index:9}"
-                "</style></head><body><div id=lost>НЕТ СВЯЗИ С УСТРОЙСТВОМ</div>"
-                "<h3>НАСТРОЙКИ СЕТИ</h3>"));
+                ".menu{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;"
+                "margin-bottom:12px;border-bottom:1px solid #444;padding-bottom:8px}"
+                ".menu a{color:#8af;text-decoration:none;font-size:15px;"
+                "padding:5px 10px;border-radius:7px}"
+                ".menu a.cur{background:#3a5;color:#fff}"
+                "</style></head><body><div id=lost>НЕТ СВЯЗИ С УСТРОЙСТВОМ</div>"));
+      sendMenu(c, MN_SET);
+      c.print(F("<h3>НАСТРОЙКИ СЕТИ</h3>"));
 
       char buf[96];
       IPAddress lip = Ethernet.localIP();
@@ -906,7 +942,6 @@
                 "<button onclick=\"if(confirm('Перезагрузить устройство?'))fetch('/reboot')\">Reboot</button>"
                 "<button onclick=\"location='/relaytest'\">ТЕСТ РЕЛЕ</button>"
                 "<button onclick=\"location='/debug'\">DEBUG LOG</button>"
-                "<div style='margin:10px'><a href='/'>← На главную</a></div>"
                 "<div class=note>Состояние (обновляется каждые 2 с):</div>"
                 "<pre id=st style='text-align:left;font-size:12px;display:inline-block'></pre>"
                 "<script>var BN=['160M','80M','40M','20M','15M','10M'];"
@@ -1127,7 +1162,14 @@
                 ".ctl{margin:14px 0}button.big{padding:9px 16px;font-size:15px;border:0;"
                 "border-radius:8px;cursor:pointer;background:#666;color:#fff;margin:0 5px}"
                 "#msg{color:#8f8;min-height:18px}a{color:#8af}.note{color:#aa8;font-size:13px}"
-                "</style></head><body><h3>ТЕСТ РЕЛЕ</h3>"
+                ".menu{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;"
+                "margin-bottom:12px;border-bottom:1px solid #444;padding-bottom:8px}"
+                ".menu a{color:#8af;text-decoration:none;font-size:15px;"
+                "padding:5px 10px;border-radius:7px}"
+                ".menu a.cur{background:#3a5;color:#fff}"
+                "</style></head><body>"));
+      sendMenu(c, MN_TST);
+      c.print(F("<h3>ТЕСТ РЕЛЕ</h3>"
                 "<div class=note>Штатная логика отключена на 5 мин. "
                 "Клик — ВКЛ/ВЫКЛ и залипает (зелёный = ON, проверяйте линию). "
                 "ПРОГОН — бегущий щелчок по всем 32; &#9654; — по строке.</div>"
@@ -1135,7 +1177,6 @@
                 "<button class=big onclick='off24()'>ВСЕ OFF</button>"
                 "<button class=big onclick='quit()'>ЗАВЕРШИТЬ</button></div>"
                 "<div id=grid></div><div id=msg></div>"
-                "<div style='margin:12px'><a href='/settings'>← Настройки</a></div>"
                 "<script>"
                 "var BN=['160M','80M','40M','20M','15M','10M','BANK'],B=[],"
                 "g=document.getElementById('grid'),"
@@ -1201,15 +1242,21 @@
                 "table{margin:auto;border-collapse:collapse;font-size:13px}"
                 "td{padding:1px 10px;text-align:left;border-bottom:1px solid #333}"
                 "tr:nth-child(odd){background:#262626}.dead{color:#f66;font-size:18px}"
-                ".lg{color:#8af;font-size:11px;line-height:1.6}</style></head><body>"
-                "<h3>DEBUG LOG <span id=st></span></h3><div id=alive></div>"
+                ".lg{color:#8af;font-size:11px;line-height:1.6}"
+                ".menu{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;"
+                "margin-bottom:12px;border-bottom:1px solid #444;padding-bottom:8px}"
+                ".menu a{color:#8af;text-decoration:none;font-size:15px;"
+                "padding:5px 10px;border-radius:7px}"
+                ".menu a.cur{background:#3a5;color:#fff}"
+                "</style></head><body>"));
+      sendMenu(c, MN_DBG);
+      c.print(F("<h3>DEBUG LOG <span id=st></span></h3><div id=alive></div>"
                 "<table id=log></table>"
                 "<div class=lg>H=HTTP запрос(1-я буква пути,IP) h=ответ отправлен "
                 "S=сокет убит(индекс,статус hex) N=сеть(0=netReset,1=begin,2=CAT-sock) "
                 "P=пир(диапазон,1=жив/0=lost) W=HW-диапазон R=реле(band,port) "
                 "T=тест p=UDP-отправка не удалась B=boot(1=холод) X=рестарт(этап) "
                 "C=CAT(band/9=TX,1=жив/0=lost) c=чужой UDP(октет IP)</div>"
-                "<div><a href='/settings' style='color:#8af'>← Настройки</a></div>"
                 "<script>var T={'H':'HTTP req','h':'HTTP ok','S':'sock kill',"
                 "'N':'net','P':'peer','W':'HW band','R':'relay','T':'test',"
                 "'p':'UDP fail','B':'boot','X':'restart','C':'CAT','c':'CAT drop'};"
@@ -1255,6 +1302,88 @@
         first = false;
       }
       c.print(F("]}"));
+    }
+
+    // ------------------------- СТРАНИЦА ПОМОЩИ (/help) -------------------------
+
+    void sendHelpPage(Print &c) {
+      sendHead(c, "200 OK", "text/html; charset=utf-8");
+      c.print(F("<!DOCTYPE html><html><head><meta charset=utf-8>"
+                "<meta name=viewport content='width=device-width'>"
+                "<title>Помощь</title><style>"
+                "body{font-family:sans-serif;background:#222;color:#eee;"
+                "margin:12px auto;max-width:640px;padding:0 10px}"
+                ".menu{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px;"
+                "border-bottom:1px solid #444;padding-bottom:8px}"
+                ".menu a{color:#8af;text-decoration:none;font-size:15px;"
+                "padding:5px 10px;border-radius:7px}"
+                ".menu a.cur{background:#3a5;color:#fff}"
+                "h3{font-size:15px;margin:16px 0 6px;color:#cc9}"
+                "table{border-collapse:collapse;width:100%}"
+                "td{padding:6px 8px;border-bottom:1px solid #333;"
+                "vertical-align:top;font-size:14px;line-height:1.4}"
+                "td.g{width:52px;font-size:15px;text-align:center;white-space:nowrap}"
+                ".m{color:#999;font-size:13px}"
+                "</style></head><body>"));
+      sendMenu(c, MN_HELP);
+      c.print(F("<h3>LCD: иконки в правой части строки 1</h3><table>"
+                "<tr><td class=g>&#10084;</td><td><b>Сердце</b> — heartbeat: мигает "
+                "2 раза в секунду — основной цикл жив. Замерло = зависание, "
+                "watchdog рестартнет плату через ~8 с.</td></tr>"
+                "<tr><td class=g>&#128279;</td><td><b>Звено цепи</b> — связь со второй "
+                "платой (UDP :8888). Целое = связь OK. <b>Мигает</b> = пир слышен, "
+                "но он нас не слышит. Разорванное = пакетов пира нет больше "
+                "5 с.</td></tr>"
+                "<tr><td class=g>&#128225;</td><td><b>Вышка</b> — DXLog CAT (UDP :12060). "
+                "Целая = CAT жив. Перечёркнутая = CAT мёртв или не настроен "
+                "(NOCAT): DXLog не запущен либо режет фильтр catIP.</td></tr>"
+                "<tr><td class=g>&#128274;</td><td><b>Замок</b> — TX: трансивер передаёт. "
+                "Коммутация полностью заморожена до возврата в RX — реле не "
+                "щёлкнут под излучением.</td></tr>"
+                "<tr><td class=g>&#9875;</td><td><b>Якорь</b> — HLD: пропали все источники "
+                "диапазона (нет HW-сигнала и CAT). Держится последняя "
+                "коммутация (holdBand) — не отпускать антенну посреди "
+                "работы.</td></tr>"
+                "<tr><td class=g>&#10071;</td><td><b>Восклицательный знак</b> — HW и CAT "
+                "не согласны в диапазоне. Управление идёт по HW; проверьте "
+                "частоту DXLog.</td></tr>"
+                "</table>"
+                "<h3>LCD: текст</h3><table>"
+                "<tr><td class=g>160M</td><td>эффективный диапазон; дописка "
+                "<b>CAT</b> — диапазон выбран по частоте DXLog (HW-сигнала "
+                "нет).</td></tr>"
+                "<tr><td class=g>NOBAND</td><td><b>NOBAND NOCAT</b> — ни диапазона, "
+                "ни CAT. <b>NO BAND v6.x</b> — CAT жив, но частота вне "
+                "диапазонов.</td></tr>"
+                "<tr><td class=g>строка 2</td><td><b>PORT n</b> или лейбл порта + "
+                "частота DXLog; <b>IP</b> — когда диапазона нет; "
+                "<b>BAND ERROR</b> — диапазон занят второй станцией "
+                "(коммутация заблокирована).</td></tr>"
+                "</table>"
+                "<h3>Веб-страница</h3><table>"
+                "<tr><td class=g>2 место</td><td>статус второй станции: "
+                "<b>OFFLINE</b> (в скобках последний занятый диапазон — липкая "
+                "блокировка) / свободно / диапазон+антенна; «нас не слышит» — "
+                "односторонняя связь.</td></tr>"
+                "<tr><td class=g>TX / RX</td><td>статус трансивера по DXLog: зелёный "
+                "RX — коммутировать можно, красный TX — заморозка.</td></tr>"
+                "<tr><td class=g>баннеры</td><td><b>ДИАПАЗОН ЗАНЯТ!!!!!</b> — "
+                "конфликт; <b>TX — КОММУТАЦИЯ ЗАМОРОЖЕНА</b> — передача; "
+                "<b>НЕТ СВЯЗИ С УСТРОЙСТВОМ</b> — браузер потерял связь "
+                "(опрос каждые 3 с, кнопки гаснут).</td></tr>"
+                "<tr><td class=g>&#9998;</td><td><b>править</b> под портом — лейбл "
+                "антенны (латиница, до 15: буквы, цифры, пробел, - _ . /). "
+                "Сохраняется в EEPROM.</td></tr>"
+                "<tr><td class=g>&#9881;</td><td><b>Настройки</b>: IP платы (после "
+                "ребута), IP пира, CAT IP (0.0.0.0 = любой источник), чекбокс "
+                "«второй CPU выключен» — снимает липкую блокировку, когда пир "
+                "выключен физически.</td></tr>"
+                "</table>"
+                "<div class=m style='margin-top:14px'>Квадраты диапазонов: "
+                "зелёный = активен, красный = занят пиром, серый = свободен "
+                "(выбор только аппаратно — контроллер 6×2 или DXLog). "
+                "Зелёная кнопка порта = реле физически включено.</div>"
+                "</body></html>"));
     }
 
     // ------------------------- HTTP МАРШРУТИЗАТОР -------------------------
@@ -1365,6 +1494,10 @@
       if (strcmp(path, "/debuglog") == 0) {
         if (!rateOk(rip, RL_C_API, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
         return debugLogJson(c);
+      }
+      if (strcmp(path, "/help") == 0) {
+        if (!rateOk(rip, RL_C_PAGE, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+        return sendHelpPage(c);
       }
       if (strcmp(path, "/relaytest") == 0) {
         if (!rateOk(rip, RL_C_PAGE, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
@@ -1478,42 +1611,69 @@
 
     // ------------------------- LCD -------------------------
 
-    // Связь с пиром: OK / 1W (мы его слышим, он нас — нет) / NP (не слышим)
-    const char* peerMark() {
-      if (!peerAlive) return "NP";
-      return peerHearsUs ? "OK" : "1W";
+    // Кастомные глифы CGRAM (5×8, слоты 0–7) — иконки вместо криптичных
+    // буквенных кодов. createChar копирует в память LCD — храним в PROGMEM.
+    const uint8_t CH_HEART = 0, CH_TOWER = 1, CH_TOWERX = 2, CH_LINK = 3,
+                  CH_LINKX = 4, CH_LOCK = 5, CH_PIN = 6, CH_WARN = 7;
+    const uint8_t GLYPHS[8][8] PROGMEM = {
+      {0b00000,0b01010,0b11111,0b11111,0b11111,0b01110,0b00100,0b00000}, // сердце — heartbeat
+      {0b00100,0b01110,0b10101,0b01110,0b00100,0b00100,0b01110,0b00000}, // вышка — CAT жив
+      {0b00001,0b00110,0b01110,0b10101,0b01100,0b00100,0b11010,0b00000}, // вышка+слэш — CAT мёртв
+      {0b00000,0b00000,0b00110,0b01001,0b10010,0b01100,0b00000,0b00000}, // звено цепи — пир OK
+      {0b00000,0b00001,0b00110,0b01010,0b10100,0b01100,0b10000,0b00000}, // звено+слэш — пира нет
+      {0b01110,0b10001,0b10001,0b11111,0b11011,0b11011,0b11111,0b00000}, // замок — TX-заморозка
+      {0b00100,0b01110,0b00100,0b11111,0b10101,0b10001,0b01110,0b00000}, // якорь — HLD, holdBand
+      {0b00100,0b01110,0b01110,0b11111,0b11111,0b00000,0b00100,0b00000}, // ! — HW≠CAT
+    };
+    void lcdGlyphsInit() {
+      for (uint8_t i = 0; i < 8; i++) {
+        uint8_t g[8];
+        memcpy_P(g, GLYPHS[i], 8);
+        lcd.createChar(i, g);
+      }
     }
 
-    // Строка 1: текст (13 симв.) + связь с пиром + мигающая *
-    void lcdTop(const char* text) {
-      char buf[17];
-      snprintf(buf, sizeof(buf), "%-13.13s%s%c", text, peerMark(), beat ? '*' : ' ');
-      lcdLine(0, buf);
+    // Строка 1: текст (12 колонок) + глиф состояния (12) + CAT-вышка (13) +
+    // звено пира (14) + сердце (15). Пир: звено=OK, мигает=1W (нас не
+    // слышат), разрыв=нет пакетов. NOCAT = перечёркнутая вышка.
+    void lcdTop(const char* text, uint8_t sg) {
+      char buf[13];
+      snprintf(buf, sizeof(buf), "%-12.12s", text);
+      lcd.setCursor(0, 0);
+      lcd.print(buf);
+      lcd.write(sg);
+      lcd.write(catActive ? CH_TOWER : CH_TOWERX);
+      lcd.write(!peerAlive ? CH_LINKX
+               : peerHearsUs ? CH_LINK
+               : (uint8_t)(beat ? CH_LINK : ' '));   // 1W — мигает
+      lcd.write(beat ? CH_HEART : ' ');
     }
 
     void lcdDraw() {
-      if (millis() - lastBeat >= 500) {       // * замерла → loop стоит
+      if (millis() - lastBeat >= 500) {       // сердце замерло → loop стоит
         lastBeat = millis();
         beat = !beat;
         lcd.setCursor(15, 0);
-        lcd.print(beat ? '*' : ' ');
+        lcd.write(beat ? CH_HEART : ' ');
       }
       if (!lcdDirty) return;
       lcdDirty = false;
       if (testMode) {                         // ручной тест — реле под рукой
-        lcdTop("RELAY TEST");
+        lcdTop("RELAY TEST", ' ');
         lcdLine(1, "manual control");
         return;
       }
       char l1[20], l2[20];
+      uint8_t sg = ' ';                       // глиф состояния (колонка 12)
       if (curBand >= 0) {
-        // Маркер источника/состояния: CAT — диапазон из DXLog (нет HW),
-        // ! — HW и CAT не согласны, TX — коммутация заморожена передачей
-        const char* mk = txHold ? " TX"
-                      : (hwBand < 0 && catBand >= 0) ? " CAT"
-                      : catMismatch() ? " !"
-                      : (hwBand < 0 && catBand < 0) ? " HOLD" : "";
-        snprintf(l1, sizeof(l1), "BAND:%s%s", BAND_NAMES[curBand], mk);
+        // « CAT» текстом — диапазон пришёл из DXLog. Состояние — глифом:
+        // замок=TX-заморозка, !=HW≠CAT, якорь=HLD (нет источников —
+        // держим holdBand). NOCAT показывает перечёркнутая вышка (кол.13).
+        const char* mk = (hwBand < 0 && catBand >= 0) ? " CAT" : "";
+        sg = txHold ? CH_LOCK
+           : catMismatch() ? CH_WARN
+           : (hwBand < 0 && catBand < 0) ? CH_PIN : ' ';
+        snprintf(l1, sizeof(l1), "%s%s", BAND_NAMES[curBand], mk);
         // Частота DXLog — приоритет: резервируем её место в конце,
         // лейбл обрезаем до оставшейся ширины (16 колонок LCD).
         char tail[12] = "";
@@ -1531,16 +1691,14 @@
         }
       } else {
         // Нет ни HW, ни CAT: строка 1 = причина, строка 2 = IP.
-        // CAT мёртв → явно «NOCAT» (CAT жив, но частота мимо → «NO BAND v..").
-        // «NOBAND NOCAT» — без пробела: экономим колонку LCD.
+        // TX здесь — глифом-замком (txHold живёт только при живом CAT).
         IPAddress lip = Ethernet.localIP();
-        if (catActive) snprintf(l1, sizeof(l1), "%sNO BAND v%s",
-                                txHold ? "TX " : "", FW_VERSION);
-        else           snprintf(l1, sizeof(l1), "%sNOBAND NOCAT",
-                                txHold ? "TX " : "");
+        if (catActive) snprintf(l1, sizeof(l1), "NO BAND v%s", FW_VERSION);
+        else           snprintf(l1, sizeof(l1), "NOBAND NOCAT");
+        sg = txHold ? CH_LOCK : ' ';
         snprintf(l2, sizeof(l2), "%u.%u.%u.%u", lip[0], lip[1], lip[2], lip[3]);
       }
-      lcdTop(l1);
+      lcdTop(l1, sg);
       lcdLine(1, l2);
     }
 
@@ -1657,6 +1815,7 @@
       Wire.setWireTimeout(10000, true);
       lcd.begin();
       lcd.backlight();
+      lcdGlyphsInit();                       // иконки статуса в CGRAM
       // Сплэш: EW8ZO commutator / ver X.Y, пауза — успеть прочитать версию
       char bootL2[17];
       snprintf(bootL2, sizeof(bootL2), "ver %s", FW_VERSION);
