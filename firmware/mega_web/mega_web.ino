@@ -1,6 +1,6 @@
   /*
   * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-  * Версия: 4.4 (29.12.2026)
+  * Версия: 4.5 (30.12.2026)
   * ---------------------------------------------------------------
   * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
   * Различие — только настройки в EEPROM (страница /settings).
@@ -14,20 +14,20 @@
   *      аппаратных средств смены диапазона, его задаёт контроллер 6×2.
   *      Веб-выбор диапазона (webBand) ЗАКОММЕНТИРОВАН. Порт выбирается
   *      вебом на активном диапазоне; включается его lastPort.
-  *   3. Межстанционная блокировка: опрос peer GET /api/band каждые ~1 с
-  *      + фазовый сдвиг по IP (анти-deadlock readBody при синхронном
-  *      старте с одного БП); оффлайн — каждые 3 с, таймауты короче;
-  *      занятый диапазон на странице — красный, выбор запрещён (409).
+  *   3. Межстанционная блокировка: обмен UDP :8888 каждые 300 мс (пира нет —
+  *      каждые 2 с); 5 с без пакетов → OFFLINE; занятый диапазон на странице —
+  *      красный, выбор запрещён (409). С v4.4 и старше НЕ совместимо.
   *   4. API: /api/band, /api/state — антифлуд по IP (429).
   *   5. /settings — смена нашего IP (EEPROM+reboot), IP пира (сразу),
-  *      тест связи с пиром, Reboot (jmp 0), живой JSON наш + КЭШ пира
-  *      (один запрос /dstate — без исходящего коннекта, сокеты W5100).
-  *   6. LCD 1602: строка1 "BAND: xxM", строка2 "PORT n" или лейбл.
+  *      тест связи с пиром, Reboot (jmp 0), живой JSON наш + пира (/dstate).
+  *   6. LCD 1602: строка1 "BAND: xxM" + связь с пиром (OK / 1W — он нас не
+  *      слышит / NP — нет пира) + мигающая * (loop жив), строка2 "PORT n"
+  *      или лейбл.
   *   7. Сеть: только статика — IP из EEPROM → fallback 192.168.0.10.
   *      MAC генерируется при 1-м старте и хранится в EEPROM.
-  *   8. Потеря пира/сети: у W5100 нет PHY-линка → детект: пир отвечал,
-  *      а потом молчит >20с → LCD PEER LOST. Само лечится при возврате.
-  *      (Входящий HTTP не считается: своя же страница бы глушила детект.)
+  *   8. Watchdog в режиме прерывания (8 с, без аппаратного сброса): зависший
+  *      loop → jmp 0. Счётчик и этап зависания — в .noinit (LCD, /api/state).
+  *      W5100 не видит кабель: знаем только, слышим ли вторую плату.
   *   9. /relaytest — тест 24 реле: кнопки ON/OFF + прогон; штатная логика
   *      отключена (testMode) на 5 мин / до ЗАВЕРШИТЬ / ухода со страницы.
   *
@@ -42,8 +42,9 @@
   #include <utility/w5100.h>    // W5100Class::socketStatus / SnSR::execCmdSn — санитар сокетов
   #include <LiquidCrystal_I2C.h>
   #include <EEPROM.h>
+  #include <avr/wdt.h>
 
-  const char FW_VERSION[] = "4.4";
+  const char FW_VERSION[] = "4.5";
 
   // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -67,20 +68,28 @@
 
   const uint8_t  LCD_ADDR   = 0x27;
   const uint8_t  ETH_CS_PIN = 10;
+  const uint8_t  SD_CS_PIN  = 4;
 
   // ------------------------- СЕТЬ -------------------------
 
   IPAddress FALLBACK_IP(192, 168, 0, 10);    // если EEPROM-IP пуст
   IPAddress FALLBACK_PEER(192, 168, 0, 11);  // пир по умолчанию
 
-  // Опрос пира: было 200мс → 10 conn/с на пару — четыре сокета W5100
-  // заживались зомби быстрее, чем janitor успевал хоронить. 1с — запас ×5.
-  const uint32_t     PEER_POLL_MS     = 1000;  // опрос пира, когда он на связи
-  const uint32_t     PEER_POLL_OFF_MS = 3000;  // опрос, когда пир недоступен
-  const uint16_t     PEER_TIMEOUT_MS  = 400;   // таймаут соединения/ответа пира
+  // Обмен между платами — UDP: без соединений, нечему взаимно ждать
+  const uint16_t     PEER_PORT        = 8888;
+  const uint16_t     PEER_SEND_MS     = 300;   // период, когда пир слышен
+  const uint16_t     PEER_SEND_OFF_MS = 2000;  // пира нет: ARP блокирует ~0.4с
+  const uint32_t     PEER_LOST_MS     = 5000;  // нет пакетов → PEER_OFFLINE
+  const uint8_t      PEER_MAGIC0      = 0xC6;
+  const uint8_t      PEER_MAGIC1      = 0x24;
+  const uint8_t      PEER_PKT_LEN     = 5;     // magic0, magic1, band, port, hears
   const int8_t       PEER_OFFLINE     = -2;
-  const uint32_t     NET_LOST_MS      = 20000; // ни пира, ни клиентов → сеть?
   const uint32_t     TEST_MODE_MS     = 300000;// авто-выход из теста реле, 5 мин
+
+  // Повторы W5100: 100мс ×3 → пропавший клиент отпускает чип за ~1.5с
+  const uint16_t     NET_RTR_MS       = 100;
+  const uint8_t      NET_RCR          = 3;
+  const uint16_t     SEND_WAIT_MS     = 500;   // нет места в TX → бросаем клиента
 
   // Антифлуд: мин. интервал между запросами с одного IP
   const uint16_t RL_PAGE_MS = 40;
@@ -120,7 +129,14 @@
   char      labels[BAND_COUNT][PORT_COUNT][LABEL_LEN];
   IPAddress myIP, peerIP;
   byte      mac[6];
-  bool      peerLost = false;      // пир отвечал и пропал — W5100 без PHY
+  bool      peerHearsUs = false;   // пир получает наши пакеты
+  bool      peerTxNow   = false;   // наше состояние сменилось — слать сразу
+  unsigned long lastPeerRx = 0;
+  unsigned long lastPeerTx = 0;
+  EthernetUDP   udp;
+  bool      rebootPending = false; // /reboot: jmp 0 после отправки ответа
+  bool          beat     = false;  // мигающая * на LCD
+  unsigned long lastBeat = 0;
   uint8_t   stateVer = 0;          // версия состояния для авто-refresh страницы
   bool      lcdDirty = true;
   // Тест реле: ручной режим — штатная логика не трогает реле, авто-выход
@@ -143,7 +159,46 @@
   struct RlSlot { uint32_t ip; uint32_t ms; };
   RlSlot rlAll[RL_C_N][3];
 
+  // ------------------------- WATCHDOG + ЧЁРНЫЙ ЯЩИК -------------------------
+  // WDT только в режиме прерывания (без аппаратного сброса → бутлоадер не
+  // участвует, boot-loop невозможен): loop завис на 8с → ISR → jmp 0.
+  // .noinit переживает jmp 0, теряется только при выключении питания.
+  enum { ST_SETUP, ST_NET, ST_HTTP, ST_PEER, ST_LCD, ST_N };
+  const char* const STAGE_NAMES[ST_N] = {"SETUP", "NET", "HTTP", "PEER", "LCD"};
+  struct BlackBox { uint16_t magic; uint16_t resets; uint8_t stage; uint8_t hang; };
+  BlackBox bb __attribute__((section(".noinit")));
+  const uint16_t BB_MAGIC = 0x5AC3;
+
+  void selfRestart() {
+    bb.hang = bb.stage;
+    bb.resets++;
+    asm volatile("jmp 0");
+  }
+
+  ISR(WDT_vect) { selfRestart(); }
+
+  void stage(uint8_t s) {
+    bb.stage = s;
+    wdt_reset();
+  }
+
+  void wdtStart() {
+    cli();
+    wdt_reset();
+    MCUSR &= ~_BV(WDRF);
+    WDTCSR = _BV(WDCE) | _BV(WDE);
+    WDTCSR = _BV(WDIE) | _BV(WDP3) | _BV(WDP0);    // 8 с, только прерывание
+    sei();
+  }
+
+  const char* hangName() { return bb.resets ? STAGE_NAMES[bb.hang] : "-"; }
+
   // ------------------------- УТИЛИТЫ -------------------------
+
+  // У W5100 4 сокета, а MAX_SOCK_NUM на Mega = 8
+  uint8_t sockCount() {
+    return Ethernet.hardwareStatus() == EthernetW5100 ? 4 : MAX_SOCK_NUM;
+  }
 
   void lcdLine(uint8_t row, const char* text) {
     lcd.setCursor(0, row);
@@ -248,7 +303,12 @@
     if (testMode) return;                    // тест реле — штатная логика молчит
     int8_t nb = effBand();
     int8_t np = (nb >= 0) ? (int8_t)lastPort[nb] : -1;
-    curBand = nb; curPort = np;                  // отображаемое состояние (UI/LCD)
+    if (nb != curBand || np != curPort) {        // реле могут не меняться (конфликт),
+      curBand = nb; curPort = np;                // а UI/LCD и пир должны узнать
+      lcdDirty = true;
+      peerTxNow = true;
+      stateVer++;
+    }
 
     int8_t rb = nb, rp = np;
     if (bandConflict()) { rb = -1; rp = -1; }    // КАТЕГОРИЧЕСКИ: диапазон занят
@@ -339,7 +399,36 @@
 
   // ------------------------- HTTP ОТВЕТЫ -------------------------
 
-  void sendHead(EthernetClient &c, const char* status, const char* ctype) {
+  // print(F()) отдаёт по одному байту, а каждый write() клиента — отдельный SEND
+  // в чип. Копим и шлём блоками; нет места за SEND_WAIT_MS — клиент брошен,
+  // остаток ответа выкидываем.
+  class BufOut : public Print {
+  public:
+    explicit BufOut(EthernetClient &client) : c(client) {}
+    using Print::write;
+    size_t write(uint8_t b) override {
+      if (len == sizeof(buf)) send();
+      buf[len++] = b;
+      return 1;
+    }
+    void send() {
+      unsigned long t0 = millis();
+      while (!dead && len && c.availableForWrite() < (int)len) {
+        delay(1);
+        dead = millis() - t0 > SEND_WAIT_MS;
+      }
+      if (!dead && len) c.write(buf, len);
+      len = 0;
+      wdt_reset();
+    }
+  private:
+    EthernetClient &c;
+    uint8_t  buf[256];
+    uint16_t len  = 0;
+    bool     dead = false;
+  };
+
+  void sendHead(Print &c, const char* status, const char* ctype) {
     c.print(F("HTTP/1.0 "));
     c.println(status);
     c.print(F("Content-Type: "));
@@ -348,12 +437,12 @@
     c.println();
   }
 
-  void sendJson(EthernetClient &c, const char* status, const char* body) {
+  void sendJson(Print &c, const char* status, const char* body) {
     sendHead(c, status, "application/json");
     c.print(body);
   }
 
-  void sendErr(EthernetClient &c, const char* status, const char* msg) {
+  void sendErr(Print &c, const char* status, const char* msg) {
     sendHead(c, status, "text/html; charset=utf-8");
     c.print(F("<meta charset=utf-8><body style='background:#222;color:#eee;"
               "font-family:sans-serif;text-align:center'><h3>"));
@@ -361,7 +450,7 @@
     c.print(F("</h3><a href='/' style='color:#8af'>← Назад</a>"));
   }
 
-  void redirect(EthernetClient &c, const char* to) {
+  void redirect(Print &c, const char* to) {
     c.println(F("HTTP/1.0 302 Found"));
     c.print(F("Location: "));
     c.println(to);
@@ -372,12 +461,12 @@
   void buildState(char* b, uint8_t n) {
     // Сырые статусы аппаратных сокетов (SnSR hex) — видно зомби вживую
     char sk[2 * MAX_SOCK_NUM + 1];
-    for (uint8_t i = 0; i < MAX_SOCK_NUM; i++)
+    for (uint8_t i = 0; i < sockCount(); i++)
       snprintf(sk + 2 * i, 3, "%02x", EthernetClient(i).status());
-    snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"hw\":%d,\"net\":%d,\"ls\":%d,\"hs\":%d,\"sk\":\"%s\",\"ver\":%u,\"fw\":\"%s\"}",
-            curBand, curPort, peerBand, peerPort, hwBand >= 0 ? 1 : 0,
-            peerLost ? 0 : 1, Ethernet.linkStatus(), Ethernet.hardwareStatus(),
-            sk, stateVer, FW_VERSION);
+    snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"hears\":%d,\"hw\":%d,\"hs\":%d,\"sk\":\"%s\",\"up\":%lu,\"rst\":%u,\"hang\":\"%s\",\"ver\":%u,\"fw\":\"%s\"}",
+            curBand, curPort, peerBand, peerPort, peerHearsUs ? 1 : 0,
+            hwBand >= 0 ? 1 : 0, Ethernet.hardwareStatus(), sk, millis() / 1000,
+            bb.resets, hangName(), stateVer, FW_VERSION);
   }
 
   // ------------------------- ПАРСИНГ ЗАПРОСА -------------------------
@@ -436,7 +525,7 @@
 
   // ------------------------- СТРАНИЦА УПРАВЛЕНИЯ -------------------------
 
-  void sendMainPage(EthernetClient &c) {
+  void sendMainPage(Print &c) {
     sendHead(c, "200 OK", "text/html; charset=utf-8");
     c.print(F("<!DOCTYPE html><html><head><meta charset=utf-8>"
               "<meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -505,6 +594,8 @@
         c.print(buf);
       }
     }
+    if (peerBand != PEER_OFFLINE && !peerHearsUs)
+      c.print(F(" <b style='color:#da6'>(нас не слышит)</b>"));
     if (hwBand >= 0) c.print(F(" | диапазон: HW"));
     else c.print(F(" | <b style='color:#da6'>нет HW-сигнала</b>"));
     c.print(F("</div>"));
@@ -578,7 +669,7 @@
 
   // ------------------------- СТРАНИЦА НАСТРОЕК -------------------------
 
-  void ipInputs(EthernetClient &c, const char* prefix, IPAddress ip) {
+  void ipInputs(Print &c, const char* prefix, IPAddress ip) {
     char buf[64];
     for (uint8_t i = 0; i < 4; i++) {
       snprintf(buf, sizeof(buf),
@@ -588,7 +679,7 @@
     }
   }
 
-  void sendSettingsPage(EthernetClient &c) {
+  void sendSettingsPage(Print &c) {
     sendHead(c, "200 OK", "text/html; charset=utf-8");
     c.print(F("<!DOCTYPE html><html><head><meta charset=utf-8>"
               "<meta name=viewport content='width=device-width'>"
@@ -629,10 +720,11 @@
               "return r.json()})"
               ".then(function(j){"
               "if(j.ok){var b=(j.band>=0&&j.band<6)?(BN[j.band]):'нет (свободен)';"
-              "el.style.color='#6d6';"
-              "el.textContent='СВЯЗЬ OK — '+j.ms+' ms — peer band: '+b;}"
+              "el.style.color=j.hears?'#6d6':'#da6';"
+              "el.textContent='СВЯЗЬ OK — пакет '+j.age+' ms назад — peer band: '+b+"
+              "(j.hears?'':' — НО пир нас не слышит');}"
               "else{el.style.color='#d66';"
-              "el.textContent='НЕТ СВЯЗИ: '+j.peer+' ('+j.ms+' ms)';}})"
+              "el.textContent='НЕТ СВЯЗИ: '+j.peer;}})"
               ".catch(function(e){el.style.color='#d66';"
               "el.textContent=(e=='HTTP 429')?'СЛИШКОМ ЧАСТО — подождите пару "
               "секунд и нажмите ещё раз':'ОШИБКА: '+e;})}"
@@ -647,129 +739,69 @@
               "</script></body></html>"));
   }
 
-  // ------------------------- КЛИЕНТ К ПИРУ -------------------------
+  // ------------------------- ОБМЕН С ПИРОМ (UDP) -------------------------
 
-  // Читает тело HTTP-ответа (пропуская заголовки) в buf. true = есть данные.
-  bool readBody(EthernetClient &cl, char* buf, uint8_t n, uint16_t ms) {
-    unsigned long dl = millis() + ms;
-    uint8_t st = 0, i = 0;
-    while (millis() < dl) {
-      if (!cl.connected() && !cl.available()) break;
-      if (!cl.available()) { delay(1); continue; }  // не жечь шину впустую
-      char ch = cl.read();
-      if (st < 4) {                     // ищем конец заголовков \r\n\r\n
-        if (st == 0)      st = (ch == '\r') ? 1 : 0;
-        else if (st == 1) st = (ch == '\n') ? 2 : (ch == '\r' ? 1 : 0);
-        else if (st == 2) st = (ch == '\r') ? 3 : 0;
-        else              st = (ch == '\n') ? 4 : (ch == '\r' ? 1 : 0);
-      } else if (i < n - 1) {
-        buf[i++] = ch;
-      }
-    }
-    buf[i] = 0;
-    return i > 0;
+  void peerReset() {
+    peerBand = PEER_OFFLINE;
+    peerPort = -1;
+    peerHearsUs = false;
+    stateVer++;
+    lcdDirty = true;
   }
 
-  // Числовое значение поля из JSON-ответа вида {"band":2,"port":1}
-  int parseField(const char* body, const char* key) {
-    char pat[16];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char* p = strstr(body, pat);
-    if (!p) return -3;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != ':') return -3;         // ключ найден, но это не пара key:value
-    return atoi(p + 1);
-  }
-
-  // Запрос к пиру GET /api/band. Возврат: 0..5 диапазон, -1 свободен,
-  // PEER_OFFLINE — нет связи/невалидный ответ. Порт пира кладёт в *pport.
-  int8_t fetchPeerBand(int8_t *pport) {
-    EthernetClient pc;
-    // Мёртвый пир — короткие таймауты: нечего висеть 1.2с на трупе,
-    // loop остаётся отзывчивым; «проснувшегося» за 300мс по LAN поймаем.
-    bool off = (peerBand == PEER_OFFLINE);
-    pc.setConnectionTimeout(off ? 150 : PEER_TIMEOUT_MS);
-    int8_t res = PEER_OFFLINE;
-    *pport = -1;
-    if (pc.connect(peerIP, 80)) {
-      pc.println(F("GET /api/band HTTP/1.0"));
-      pc.println(F("Connection: close"));
-      pc.println();
-      char body[48];
-      if (readBody(pc, body, sizeof(body), off ? 300 : 800)) {
-        int v = parseField(body, "band");
-        if (v >= -1 && v < BAND_COUNT) {
-          res = (int8_t)v;
-          int pp = parseField(body, "port");
-          *pport = (pp >= -1 && pp < PORT_COUNT) ? (int8_t)pp : -1;
-        }
-      }
-    }
-    pc.stop();
-    return res;
-  }
-
-  unsigned long lastPeerPoll = 0;
-  uint8_t      peerFails = 0;        // подряд неудачных опросов — антидребезг
-  // Детект потери сети (W5100 не видит PHY): последний ответ пира / клиент
-  unsigned long lastPeerOk   = 0;   // 0 = ни разу не отвечал → без аларма
-  void pollPeer() {
-    // Пир offline → редкий опрос. Фазовый сдвиг по октету нашего IP:
-    // платы, стартовавшие одновременно, не ловят deadlock в readBody —
-    // разведены фиксированно, без random (сид мог совпасть).
-    uint32_t interval = ((peerBand == PEER_OFFLINE) ? PEER_POLL_OFF_MS : PEER_POLL_MS)
-                        + (uint16_t)myIP[3] * 37 % 500;
-    if (millis() - lastPeerPoll < interval) return;
-    lastPeerPoll = millis();
-    int8_t oldBand = peerBand, oldPort = peerPort;
-    int8_t pp = -1;
-    int8_t nb = fetchPeerBand(&pp);
-    if (nb == PEER_OFFLINE) {
-      if (peerBand == PEER_OFFLINE) return;   // уже offline — ничего не изменилось
-      // Одиночный сбой — обычно занятость сокетов W5100; OFFLINE только после
-      // 3 промахов подряд, иначе peer хлопает → ver++ → reload-шторм страницы
-      if (++peerFails < 3) return;
-      peerBand = PEER_OFFLINE;
-      peerPort = -1;
-    } else {
-      peerFails = 0;                          // online принимаем сразу
-      lastPeerOk = millis();                  // для детекта потери сети
-      peerBand = nb;
-      peerPort = pp;
-    }
-    if (peerBand != oldBand || peerPort != oldPort) {
+  void peerReceive() {
+    for (uint8_t k = 0; k < 8; k++) {
+      int n = udp.parsePacket();
+      if (n <= 0) return;
+      uint8_t p[PEER_PKT_LEN];
+      if (n != PEER_PKT_LEN || udp.remoteIP() != peerIP ||
+          udp.read(p, sizeof(p)) != PEER_PKT_LEN ||
+          p[0] != PEER_MAGIC0 || p[1] != PEER_MAGIC1) continue;
+      int8_t b = (int8_t)p[2], pp = (int8_t)p[3];
+      if (b < -1 || b >= BAND_COUNT || pp < -1 || pp >= PORT_COUNT) continue;
+      lastPeerRx = millis();
+      bool hears = p[4] != 0;
+      if (b == peerBand && pp == peerPort && hears == peerHearsUs) continue;
+      peerBand = b; peerPort = pp; peerHearsUs = hears;
       stateVer++;
       lcdDirty = true;              // конфликт мог появиться/исчезнуть
     }
   }
 
+  void peerSend() {
+    uint16_t every = (peerBand == PEER_OFFLINE) ? PEER_SEND_OFF_MS : PEER_SEND_MS;
+    if (!peerTxNow && millis() - lastPeerTx < every) return;
+    peerTxNow = false;
+    lastPeerTx = millis();
+    const uint8_t p[PEER_PKT_LEN] = {PEER_MAGIC0, PEER_MAGIC1, (uint8_t)curBand,
+                                     (uint8_t)curPort,
+                                     (uint8_t)(peerBand != PEER_OFFLINE)};
+    if (udp.beginPacket(peerIP, PEER_PORT)) {
+      udp.write(p, sizeof(p));
+      udp.endPacket();
+    }
+  }
+
+  void pollPeer() {
+    bool wasOffline = (peerBand == PEER_OFFLINE);
+    peerReceive();
+    if (wasOffline && peerBand != PEER_OFFLINE) peerTxNow = true;  // сразу ответить
+    if (peerBand != PEER_OFFLINE && millis() - lastPeerRx > PEER_LOST_MS) peerReset();
+    peerSend();
+  }
+
   // ------------------------- ТЕСТ СВЯЗИ (/testpeer) -------------------------
 
-  void testPeer(EthernetClient &c) {
-    unsigned long t0 = millis();
-    EthernetClient pc;
-    pc.setConnectionTimeout(PEER_TIMEOUT_MS);
-    int8_t band = -3;
-    if (pc.connect(peerIP, 80)) {
-      pc.println(F("GET /api/band HTTP/1.0"));
-      pc.println(F("Connection: close"));
-      pc.println();
-      char body[48];
-      if (readBody(pc, body, sizeof(body), 800)) band = parseField(body, "band");
-    }
-    pc.stop();
-    bool ok = (band >= -1 && band < BAND_COUNT);
+  void testPeer(Print &c) {
     char out[96];
-    if (ok) {
+    if (peerBand != PEER_OFFLINE) {
       snprintf(out, sizeof(out),
-              "{\"ok\":true,\"ms\":%lu,\"peer\":\"%u.%u.%u.%u\",\"band\":%d}",
-              (unsigned long)(millis() - t0),
-              peerIP[0], peerIP[1], peerIP[2], peerIP[3], band);
+              "{\"ok\":true,\"age\":%lu,\"peer\":\"%u.%u.%u.%u\",\"band\":%d,\"hears\":%s}",
+              (unsigned long)(millis() - lastPeerRx),
+              peerIP[0], peerIP[1], peerIP[2], peerIP[3], peerBand,
+              peerHearsUs ? "true" : "false");
     } else {
-      snprintf(out, sizeof(out),
-              "{\"ok\":false,\"ms\":%lu,\"peer\":\"%u.%u.%u.%u\"}",
-              (unsigned long)(millis() - t0),
+      snprintf(out, sizeof(out), "{\"ok\":false,\"peer\":\"%u.%u.%u.%u\"}",
               peerIP[0], peerIP[1], peerIP[2], peerIP[3]);
     }
     sendJson(c, "200 OK", out);
@@ -792,7 +824,7 @@
     lcdDirty = true;
   }
 
-  void sendRelayTestPage(EthernetClient &c) {
+  void sendRelayTestPage(Print &c) {
     sendHead(c, "200 OK", "text/html; charset=utf-8");
     c.print(F("<!DOCTYPE html><html><head><meta charset=utf-8>"
               "<meta name=viewport content='width=device-width'>"
@@ -851,33 +883,9 @@
               "</script></body></html>"));
   }
 
-  // Тело /api/state пира в buf (или {"ok":false}). Браузер не может fetch
-  // в чужой origin — сервер ходит сам.
-  void fetchPeerBody(char* body, uint8_t n) {
-    body[0] = 0;
-    EthernetClient pc;
-    pc.setConnectionTimeout(PEER_TIMEOUT_MS);
-    if (pc.connect(peerIP, 80)) {
-      pc.println(F("GET /api/state HTTP/1.0"));
-      pc.println(F("Connection: close"));
-      pc.println();
-      readBody(pc, body, n, 800);
-    }
-    pc.stop();
-    if (body[0] != '{') snprintf(body, n, "{\"ok\":false}");
-  }
-
-  void peerState(EthernetClient &c) {
-    char body[200];
-    fetchPeerBody(body, sizeof(body));
-    sendJson(c, "200 OK", body);
-  }
-
-  // Один запрос = наш state + КЭШ пира (band/port с последнего pollPeer).
-  // Живой fetchPeerBody тут нельзя: открытая /settings добавляла бы по
-  // исходящему коннекту каждые 2с — на 4 сокетах W5100 это +50% чурна.
-  void doubleState(EthernetClient &c) {
-    char ub[180], out[280];
+  // Один запрос = наш state + пир (band/port из последнего UDP-пакета).
+  void doubleState(Print &c) {
+    char ub[220], out[300];
     buildState(ub, sizeof(ub));
     snprintf(out, sizeof(out),
              "{\"us\":%s,\"peer\":{\"band\":%d,\"port\":%d,\"ok\":%s}}",
@@ -888,8 +896,8 @@
 
   // ------------------------- HTTP МАРШРУТИЗАТОР -------------------------
 
-  void route(EthernetClient &c, char* path) {
-    IPAddress rip = c.remoteIP();
+  void route(EthernetClient &cl, Print &c, char* path) {
+    IPAddress rip = cl.remoteIP();
     char buf[48];
 
     if (strcmp(path, "/") == 0) {
@@ -898,7 +906,7 @@
     }
     if (strncmp(path, "/api/state", 10) == 0 && (path[10] == 0 || path[10] == '?')) {
       if (!rateOk(rip, RL_C_API, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
-      char b[160];
+      char b[220];
       buildState(b, sizeof(b));
       return sendJson(c, "200 OK", b);
     }
@@ -953,15 +961,12 @@
       if (nip[0] == 0) return sendErr(c, "400 Bad Request", "Некорректный IP");
       peerIP = nip;
       saveNet();
+      peerReset();
       return redirect(c, "/settings");
     }
     if (strcmp(path, "/testpeer") == 0) {
       if (!rateOk(rip, RL_C_TST, RL_TEST_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
       return testPeer(c);
-    }
-    if (strcmp(path, "/peerstate") == 0) {
-      if (!rateOk(rip, RL_C_API, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
-      return peerState(c);
     }
     if (strcmp(path, "/dstate") == 0) {
       if (!rateOk(rip, RL_C_API, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
@@ -1015,16 +1020,8 @@
       sendHead(c, "200 OK", "text/html; charset=utf-8");
       c.print(F("<meta charset=utf-8><body style='background:#222;color:#eee;"
                 "font-family:sans-serif;text-align:center'><h3>Rebooting...</h3>"));
-      c.flush();
-      c.stop();
-      delay(200);
-      // Мягкий рестарт: jmp 0. Периферия не сбрасывается, но: AVR-часть
-      // переинициализируется в init()/setup(), W5500 сбрасывается
-      // программно (MR_RST) внутри Ethernet.begin(), а пины реле
-      // сохраняют OUTPUT/HIGH → реле не щёлкнут. WDT не используем:
-      // старый бутлоадер Mega может уйти в boot-loop (WDT срабатывает
-      // ещё в бутлоадере, wdt_disable() в setup() не успеет).
-      asm volatile("jmp 0");
+      rebootPending = true;
+      return;
     }
     sendErr(c, "404 Not Found", "Not found");
   }
@@ -1050,46 +1047,72 @@
     dl = millis() + 30;
     while (client.available() && millis() < dl) client.read();
 
+    BufOut out(client);
     if (strncmp(req, "GET ", 4) == 0) {
       char* path = req + 4;
       char* sp = strchr(path, ' ');
       if (sp) *sp = 0;
-      route(client, path);
+      route(client, out, path);
     } else {
-      sendErr(client, "405 Method Not Allowed", "Only GET");
+      sendErr(out, "405 Method Not Allowed", "Only GET");
     }
+    out.send();
     client.stop();
+
+    if (rebootPending) {
+      delay(200);
+      // Мягкий рестарт: jmp 0. Периферия не сбрасывается, но: AVR-часть
+      // переинициализируется в init()/setup(), чип Ethernet сбрасывается
+      // программно (MR_RST) внутри Ethernet.begin(), а пины реле
+      // сохраняют OUTPUT/HIGH → реле не щёлкнут. Аппаратный WDT-сброс не
+      // используем: старый бутлоадер Mega может уйти в boot-loop.
+      asm volatile("jmp 0");
+    }
   }
 
   // ------------------------- LCD -------------------------
 
+  // Связь с пиром: OK / 1W (мы его слышим, он нас — нет) / NP (не слышим)
+  const char* peerMark() {
+    if (peerBand == PEER_OFFLINE) return "NP";
+    return peerHearsUs ? "OK" : "1W";
+  }
+
+  // Строка 1: текст (13 симв.) + связь с пиром + мигающая *
+  void lcdTop(const char* text) {
+    char buf[17];
+    snprintf(buf, sizeof(buf), "%-13.13s%s%c", text, peerMark(), beat ? '*' : ' ');
+    lcdLine(0, buf);
+  }
+
   void lcdDraw() {
+    if (millis() - lastBeat >= 500) {       // * замерла → loop стоит
+      lastBeat = millis();
+      beat = !beat;
+      lcd.setCursor(15, 0);
+      lcd.print(beat ? '*' : ' ');
+    }
     if (!lcdDirty) return;
     lcdDirty = false;
     // Диагностический оверлей без USB: раз в 30с на 2.5с — статусы
-    // сокетов + аптайм. Мигает = loop жив. sk: 14=LISTEN 17=ESTABL
+    // сокетов + аптайм либо самоперезапуски. sk: 14=LISTEN 17=ESTABL 22=UDP
     if (dbgUntil && millis() < dbgUntil) {
-      char d1[17], d2[17];
+      char d1[17], d2[20];
       snprintf(d1, sizeof(d1), "sk:%02x%02x%02x%02x",
                EthernetClient(0).status(), EthernetClient(1).status(),
                EthernetClient(2).status(), EthernetClient(3).status());
-      snprintf(d2, sizeof(d2), "up:%lus pf:%u",
-               millis() / 1000, peerFails);
-      lcdLine(0, d1);
+      if (bb.resets) snprintf(d2, sizeof(d2), "rst:%u %s", bb.resets, hangName());
+      else           snprintf(d2, sizeof(d2), "up:%lus", millis() / 1000);
+      lcdTop(d1);
       lcdLine(1, d2);
       return;
     }
-    if (testMode) {                         // ручной тест — реле под рукой;
-      lcdLine(0, "RELAY TEST MODE");       // потерю пира покажем во 2-й строке
-      lcdLine(1, peerLost ? "PEER LOST!" : "manual control");
+    if (testMode) {                         // ручной тест — реле под рукой
+      lcdTop("RELAY TEST");
+      lcdLine(1, "manual control");
       return;
     }
-    if (peerLost) {                         // пир отвечал и пропал
-      lcdLine(0, "PEER LOST!");
-      lcdLine(1, "CHECK LAN/PEER");
-      return;
-    }
-    char l1[20], l2[20];                    // "IP:192.168.100.200" = 18+1
+    char l1[20], l2[20];
     if (curBand >= 0) {
       if (hwBand >= 0) snprintf(l1, sizeof(l1), "BAND: %s", BAND_NAMES[curBand]);
       else             snprintf(l1, sizeof(l1), "BAND:%s WEB", BAND_NAMES[curBand]);
@@ -1101,23 +1124,42 @@
         snprintf(l2, sizeof(l2), "PORT %u", curPort + 1);
       }
     } else {
-      // Нет входов от 6×2: строка 1 = IP (видно, что жива), строка 2 = причина
+      // Нет входов от 6×2: строка 1 = причина + версия, строка 2 = IP
       IPAddress lip = Ethernet.localIP();
-      snprintf(l1, sizeof(l1), "IP:%u.%u.%u.%u", lip[0], lip[1], lip[2], lip[3]);
-      snprintf(l2, sizeof(l2), "NO HW BAND v%s", FW_VERSION);  // +версия, 15 симв.
+      snprintf(l1, sizeof(l1), "NO BAND v%s", FW_VERSION);
+      snprintf(l2, sizeof(l2), "%u.%u.%u.%u", lip[0], lip[1], lip[2], lip[3]);
     }
-    lcdLine(0, l1);
+    lcdTop(l1);
     lcdLine(1, l2);
   }
 
   // ------------------------- СЕТЬ: ИНИЦИАЛИЗАЦИЯ -------------------------
 
+  // Полный подъём сети — при старте и после сброса чипа
+  void netStart() {
+    Ethernet.begin(mac, myIP);                 // только статический IP
+    Ethernet.setRetransmissionTimeout(NET_RTR_MS);
+    Ethernet.setRetransmissionCount(NET_RCR);
+    udp.begin(PEER_PORT);
+    server.begin();
+  }
+
+  // Повторный Ethernet.begin чип НЕ сбрасывает (библиотека считает его уже
+  // инициализированным) — сбрасываем явно через MR.RST
+  void netReset() {
+    udp.stop();
+    SPI.beginTransaction(SPI_ETHERNET_SETTINGS);
+    W5100.writeMR(0x80);
+    SPI.endTransaction();
+    delay(2);
+    netStart();
+  }
+
   void netInit() {
     Ethernet.init(ETH_CS_PIN);
     lcdLine(0, "NET...");
     if (myIP[0] == 0) myIP = FALLBACK_IP;      // EEPROM пуст → статика
-    Ethernet.begin(mac, myIP);                 // только статический IP
-    server.begin();
+    netStart();
 
     IPAddress lip = Ethernet.localIP();
     char buf[16];
@@ -1127,13 +1169,21 @@
     Serial.print(F("IP: "));
     Serial.println(lip);
     delay(2500);                               // показать IP при загрузке
-    // lastPeerOk=0 → без аларма, пока пир ни разу не ответил (соло-режим).
-    // Ответил и пропал >NET_LOST_MS → PEER LOST на LCD.
   }
 
   // ------------------------- SETUP / LOOP -------------------------
 
   void setup() {
+    wdt_disable();                       // после jmp 0 watchdog ещё взведён
+    if (bb.magic != BB_MAGIC || bb.hang >= ST_N) {   // включение питания
+      bb.magic = BB_MAGIC;
+      bb.resets = 0;
+      bb.hang = ST_SETUP;
+    }
+    bb.stage = ST_SETUP;
+    digitalWrite(SD_CS_PIN, HIGH);       // SD на шилде не должна лезть в SPI
+    pinMode(SD_CS_PIN, OUTPUT);
+
     // Сначала входы и конфиг — чтобы при ТЁПЛОМ рестарте (jmp 0) сохранить
     // активное реле: keepPin держим LOW, остальные HIGH. При холодном старте
     // пины в Hi-Z, записи HIGH→OUTPUT идут микросекунды — ложного включения нет.
@@ -1174,73 +1224,62 @@
     lcdLine(1, bootL2);
     delay(3000);
 
+    wdtStart();                          // 8с с запасом покрывают netInit
     netInit();
     pollInputs();
     syncRelays();
-    // Платы стартуют синхронно от одного БП — первый опрос пира тоже
-    // разведём по фазе: чётный октет IP сразу, нечётный через ~0.7с.
-    lastPeerPoll = millis() + (uint32_t)(myIP[3] & 1) * 700;
     lcdDirty = true;
   }
 
   // Санитар сокетов (каждую секунду). У W5100 всего 4 сокета: зомби
   // съедают слушателя :80 → веб мёртв при живом ping. Чистим:
   //  - полузакрытые: FIN_WAIT/CLOSING/TIME_WAIT/LAST_ACK/CLOSE_WAIT — сразу;
-  //  - залёкшие: ЛЮБОЕ состояние ≠CLOSED/LISTEN старше 3с (браузер бросил
-  //    коннект, SYN_SENT к мёртвому пиру и т.п.); живой запрос у нас ≤~0.5с.
-  // Эскалация: 3 прохода без слушателя → полный ресет Ethernet.begin.
+  //  - залёкшие: ЛЮБОЕ состояние ≠CLOSED/LISTEN/UDP старше 3с (браузер
+  //    бросил коннект и т.п.); живой запрос у нас ≤~0.5с.
+  // Эскалация: 10 проходов без слушателя или пропал UDP → сброс чипа.
   unsigned long sockSeen[MAX_SOCK_NUM];
   uint8_t       sockPrev[MAX_SOCK_NUM];
   uint8_t       noListen = 0;             // подряд проходов без LISTEN
   unsigned long noListenSince = 0;        // когда слушатель впервые пропал
 
   void sockJanitor() {
-    bool haveListen = false;
-    for (uint8_t i = 0; i < MAX_SOCK_NUM; i++) {
+    bool haveListen = false, haveUdp = false;
+    for (uint8_t i = 0; i < sockCount(); i++) {
       uint8_t s = EthernetClient(i).status();   // SnSR через friend-доступ клиента
       if (s != sockPrev[i]) { sockPrev[i] = s; sockSeen[i] = millis(); }
       if (s == SnSR::LISTEN) { haveListen = true; continue; }
+      if (s == SnSR::UDP) { haveUdp = true; continue; }   // канал пира
       if (s == SnSR::CLOSED) continue;
       bool deadEnd = (s == SnSR::FIN_WAIT || s == SnSR::CLOSING ||
                       s == SnSR::TIME_WAIT || s == SnSR::LAST_ACK ||
                       s == SnSR::CLOSE_WAIT);
-      if (deadEnd || millis() - sockSeen[i] > 3000)
+      if (deadEnd || millis() - sockSeen[i] > 3000) {
+        SPI.beginTransaction(SPI_ETHERNET_SETTINGS);
         W5100Class::execCmdSn(i, Sock_CLOSE);  // → CLOSED, available() переслушает
+        SPI.endTransaction();
+      }
     }
-    if (!haveListen) {
+    if (haveListen) { noListen = 0; noListenSince = 0; }
+    else {
       if (!noListenSince) noListenSince = millis();
-      if (++noListen >= 10) {         // 10с без слушателя — ресет сети
-        Ethernet.begin(mac, myIP);
-        server.begin();
-        noListen = 0;
-      } else server.begin();          // слушатель потерян — поднять заново
-    } else { noListen = 0; noListenSince = 0; }
+      noListen++;
+    }
+    if (noListen >= 10 || !haveUdp) {       // сброс чипа и сети
+      netReset();
+      noListen = 0;
+    } else if (!haveListen) server.begin(); // слушатель потерян — поднять заново
   }
 
-  unsigned long lastLinkCheck = 0;
   unsigned long lastJanitor   = 0;
 
   void loop() {
+    wdt_reset();
     pollInputs();
     syncRelays();                    // ловит и peer-события (конфликт вкл/выкл)
 
-    // Детект связи раз в секунду. У W5100 нет PHY-регистра; входящий HTTP
-    // не доказательство — своя же открытая страница глушила бы детект.
-    // Честный признак: пир ОТВЕЧАЛ (lastPeerOk>0), а теперь молчит >20с
-    // → наш кабель выдернут или пир умер → LCD PEER LOST. Лечится само.
-    if (millis() - lastLinkCheck > 1000) {
-      lastLinkCheck = millis();
-      bool down = (lastPeerOk != 0) && (millis() - lastPeerOk > NET_LOST_MS);
-      if (down != peerLost) {
-        peerLost = down;
-        if (down) peerBand = PEER_OFFLINE;
-        lcdDirty = true;
-        stateVer++;
-      }
-    }
-
     // W5100: всего 4 аппаратных сокета — TIME_WAIT/FIN_WAIT жрут их быстро.
     // Чистим каждую секунду, иначе «пингуется, но HTTP мёртв».
+    stage(ST_NET);
     if (millis() - lastJanitor > 1000) {
       lastJanitor = millis();
       sockJanitor();
@@ -1250,7 +1289,7 @@
     // janitor и ресеты сети → мягкий рестарт (jmp 0): реле сохранятся,
     // веб оживёт сам. Железная смерть чипа — ребут раз в ~1.5 мин, не хуже.
     if (noListenSince && millis() - noListenSince > 60000)
-      asm volatile("jmp 0");
+      selfRestart();
 
     // Sysinfo-оверлей на LCD: окно 2.5с раз в 30с, потом вернуть экран
     if (millis() > nextDbg) { nextDbg = millis() + 30000; dbgUntil = millis() + 2500; lcdDirty = true; }
@@ -1259,9 +1298,11 @@
     // Тест реле сам себя не завершит: забыли страницу → авто-выход
     if (testMode && millis() > testModeUntil) exitTest();
 
-    // Дренируем очередь клиентов до 4 за итерацию — пока pollPeer
-    // блокирует loop, входящие не должны копиться в очереди.
-    for (uint8_t k = 0; k < 4; k++) handleHttp();
-    pollPeer();                    // опрашиваем и при «потере» — это путь назад
+    // Дренируем очередь клиентов до 4 за итерацию — пока loop занят,
+    // входящие не должны копиться в очереди.
+    for (uint8_t k = 0; k < 4; k++) { stage(ST_HTTP); handleHttp(); }
+    stage(ST_PEER);
+    pollPeer();
+    stage(ST_LCD);
     lcdDraw();
   }
