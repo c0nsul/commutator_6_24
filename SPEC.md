@@ -447,3 +447,17 @@ DXLog RadioInfo UDP broadcast → :12060 (RUN→.10, MULT→.11).
   пира снимает блокировку.
 - catReceive: гейт по подстроке "RadioInfo" — чужой UDP на :12060 не
   ломает CAT-логику и не держит catActive.
+
+---
+# SPEC: mega_web v5.7 — правки по ревью №2 (30.12.2026)
+- bootGraceUntil перенесён после netInit(): раньше ставился до delay(3с)+
+  netInit(2.5с) → окно холодного старта истекало до первого loop().
+- peerReceive/catReceive: мусорные/длинные UDP-пакеты дочитываются в никуда
+  (недочитанный _remaining навсегда блокировал канал — parsePacket
+  возвращает его же).
+- peerSend шлёт appliedBand/appliedPort когда реле применены (при
+  TX-заморозке пир видит реально излучаемый диапазон), иначе curBand;
+  проверка endPacket → событие 'p'.
+- BufOut: wdt_reset() в цикле ожидания TX-буфера (медленный клиент ×N).
+- debugLogJson: буфер 192 (header ~140 байт обрезал JSON → "НЕТ СВЯЗИ").
+- hangName: guard на битый bb.hang в .noinit.

@@ -1,6 +1,6 @@
   /*
   * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-  * Версия: 5.6 (30.12.2026)
+  * Версия: 5.7 (30.12.2026)
   * ---------------------------------------------------------------
   * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
   * Различие — только настройки в EEPROM (страница /settings).
@@ -44,7 +44,7 @@
   #include <EEPROM.h>
   #include <avr/wdt.h>
 
-  const char FW_VERSION[] = "5.6";
+  const char FW_VERSION[] = "5.7";
 
   // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -250,7 +250,10 @@
     sei();
   }
 
-  const char* hangName() { return bb.resets ? STAGE_NAMES[bb.hang] : "-"; }
+  const char* hangName() {
+    if (!bb.resets) return "-";
+    return (bb.hang < ST_N) ? STAGE_NAMES[bb.hang] : "?";   // .noinit битый → guard
+  }
 
   // ------------------------- УТИЛИТЫ -------------------------
 
@@ -528,7 +531,8 @@
       unsigned long t0 = millis();
       while (!dead && len && c.availableForWrite() < (int)len) {
         delay(1);
-        dead = millis() - t0 > SEND_WAIT_MS;
+        wdt_reset();                     // медленный клиент × несколько
+        dead = millis() - t0 > SEND_WAIT_MS;   // flush'ей мог бы добить WDT
       }
       if (!dead && len) c.write(buf, len);
       len = 0;
@@ -937,9 +941,16 @@
       int n = udp.parsePacket();
       if (n <= 0) return;
       uint8_t p[PEER_PKT_LEN];
+      // Пакет надо ДОЧИТАТЬ в любом случае: недочитанный _remaining
+      // вернётся следующим parsePacket() тем же числом — мусорный пакет
+      // без дренажа заблокирует канал пира навсегда (до ребута).
       if (n != PEER_PKT_LEN || udp.remoteIP() != peerIP ||
           udp.read(p, sizeof(p)) != PEER_PKT_LEN ||
-          p[0] != PEER_MAGIC0 || p[1] != PEER_MAGIC1) continue;
+          p[0] != PEER_MAGIC0 || p[1] != PEER_MAGIC1) {
+        uint8_t dump[16];
+        while (udp.read(dump, sizeof(dump)) > 0) {}
+        continue;
+      }
       int8_t b = (int8_t)p[2], pp = (int8_t)p[3];
       if (b < -1 || b >= BAND_COUNT || pp < -1 || pp >= PORT_COUNT) continue;
       lastPeerRx = millis();
@@ -963,12 +974,18 @@
     if (!peerTxNow && millis() - lastPeerTx < every) return;
     peerTxNow = false;
     lastPeerTx = millis();
-    const uint8_t p[PEER_PKT_LEN] = {PEER_MAGIC0, PEER_MAGIC1, (uint8_t)curBand,
-                                     (uint8_t)curPort,
+    // Пир должен видеть ФИЗИЧЕСКОЕ состояние: при TX-заморозке шлём
+    // appliedBand (диапазон, на котором реле реально стоят и излучают),
+    // а не curBand (куда хотели перейти). Нет applied → заявка curBand
+    // (конфликт-вето и гонка холодного старта работают по заявке).
+    int8_t sb = (appliedBand >= 0) ? appliedBand : curBand;
+    int8_t sp = (appliedBand >= 0) ? appliedPort : curPort;
+    const uint8_t p[PEER_PKT_LEN] = {PEER_MAGIC0, PEER_MAGIC1, (uint8_t)sb,
+                                     (uint8_t)sp,
                                      (uint8_t)peerAlive};
     if (udp.beginPacket(peerIP, PEER_PORT)) {
       udp.write(p, sizeof(p));
-      udp.endPacket();
+      if (!udp.endPacket()) logEv('p', 1, 0);   // TX не ушёл
     } else logEv('p', 0, 0);          // нет свободного UDP-сокета
   }
 
@@ -994,6 +1011,10 @@
       int len = catUdp.read(buf, sizeof(buf) - 1);
       if (len <= 0) continue;
       buf[len] = 0;
+      if (n > len) {                    // хвост пакета — дочитать в никуда,
+        uint8_t dump[32];               // иначе он вернётся «новым» пакетом
+        while (catUdp.read(dump, sizeof(dump)) > 0) {}
+      }
       IPAddress from = catUdp.remoteIP();
       if (catIP[0] && from != catIP) {
         if (catDrops < 255) catDrops++;
@@ -1175,7 +1196,8 @@
               ".then(function(j){"
               "document.getElementById('alive').innerHTML='up:'+j.up+'s rst:'+j.rst"
               "+' netr:'+j.netr+' sk:'+j.sk+' pa:'+j.pa"
-              "+' miss:'+j.miss+' tx:'+j.tx+'s rx:'+j.rx+'s';"
+              "+' miss:'+j.miss+' tx:'+j.tx+'s rx:'+j.rx+'s"
+              "+' cf:'+j.cf+' txh:'+j.txh+' cip:'+j.cip+' cd:'+j.cd;"
               "var h='';for(var i=j.ev.length-1;i>=0;i--){var e=j.ev[i];"
               "h+='<tr><td>#'+e[0]+'</td><td>'+e[1]+'s</td><td>'+e[2]+'</td><td>'+"
               "(T[e[2]]||'')+'</td><td>'+e[3]+'</td><td>'+e[4]+'</td></tr>'}"
@@ -1191,7 +1213,7 @@
     for (uint8_t i = 0; i < sockCount(); i++)
       snprintf(sk + 2 * i, 3, "%02x", EthernetClient(i).status());
     sendHead(c, "200 OK", "application/json");
-    char buf[112];
+    char buf[192];
     snprintf(buf, sizeof(buf),
             "{\"up\":%lu,\"rst\":%u,\"netr\":%u,\"sk\":\"%s\",\"pa\":%d,"
             "\"miss\":%u,\"tx\":%lu,\"rx\":%lu,\"cf\":%lu,\"txh\":%d,"
@@ -1610,7 +1632,6 @@
     // -1, чтобы после окна ожидания пира реле реально включилось.
     appliedBand = coldBoot ? -1 : hwBand;
     appliedPort = (hwBand >= 0) ? (int8_t)lastPort[hwBand] : (int8_t)-1;
-    bootGraceUntil = millis() + PEER_WAIT_MS;
 
     Serial.begin(115200);
     Serial.print(F("mega_web v"));
@@ -1631,6 +1652,9 @@
 
     wdtStart();                          // 8с с запасом покрывают netInit
     netInit();
+    // Grace окна холодного старта — после delay'ов сплэша/netInit,
+    // иначе она истекает до первого loop() и не работает вообще.
+    bootGraceUntil = millis() + PEER_WAIT_MS;
     pollInputs();
     syncRelays();
     lcdDirty = true;
