@@ -1,6 +1,6 @@
   /*
   * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-  * Версия: 4.5 (30.12.2026)
+  * Версия: 4.6 (30.12.2026)
   * ---------------------------------------------------------------
   * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
   * Различие — только настройки в EEPROM (страница /settings).
@@ -44,7 +44,7 @@
   #include <EEPROM.h>
   #include <avr/wdt.h>
 
-  const char FW_VERSION[] = "4.5";
+  const char FW_VERSION[] = "4.6";
 
   // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -1004,15 +1004,10 @@
     }
     if (strcmp(path, "/trelstate") == 0) {
       if (!rateOk(rip, RL_C_API, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
-      char m[7];                                  // 24 реле → 6 hex-ниббл, бит i = реле i
-      for (uint8_t i = 0; i < 24; i += 4) {
-        uint8_t nib = 0;
-        for (uint8_t k = 0; k < 4; k++)
-          if (digitalRead(22 + i + k) == LOW) nib |= (1 << k);
-        snprintf(m + i / 4, 2, "%x", nib);
-      }
-      m[6] = 0;
-      snprintf(buf, sizeof(buf), "{\"ok\":true,\"t\":%d,\"m\":\"%s\"}",
+      uint32_t m = 0;                             // 24 реле → 6 hex-ниббл, бит i = реле i
+      for (uint8_t i = 0; i < 24; i++)
+        if (digitalRead(RELAY_FIRST + i) == LOW) m |= 1UL << i;
+      snprintf(buf, sizeof(buf), "{\"ok\":true,\"t\":%d,\"m\":\"%06lx\"}",
               testMode ? 1 : 0, m);
       return sendJson(c, "200 OK", buf);
     }
