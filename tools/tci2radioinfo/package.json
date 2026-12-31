@@ -1,0 +1,14 @@
+{
+  "name": "tci2radioinfo",
+  "version": "1.0.0",
+  "description": "TCI (Thetis) -> UDP RadioInfo bridge for commutator 6x24 boards",
+  "main": "tci2radioinfo.js",
+  "scripts": {
+    "start": "node tci2radioinfo.js",
+    "test": "node selftest.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "license": "MIT"
+}
