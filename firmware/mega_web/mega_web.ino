@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 7.95 (31.12.2026)
+    * Версия: 8.0 (31.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -17,7 +17,8 @@
     *      вебом на активном диапазоне; включается его lastPort.
     *   3. Межстанционная блокировка: обмен UDP :8888 каждые 300 мс (пира нет —
     *      каждые 2 с); 5 с без пакетов → OFFLINE; занятый диапазон на странице —
-    *      красный, выбор запрещён (409). С v4.4 и старше НЕ совместимо.
+    *      красный, выбор запрещён (409). Пакет 6 байт (v8.0): p[5] — заявки
+    *      мультибанд-групп. С v7.x и старше НЕ совместимо — прошивать обе.
     *   4. API: /api/band, /api/state — антифлуд по IP (429).
     *   5. /settings — смена нашего IP (EEPROM+reboot), IP пира (сразу),
     *      тест связи с пиром, Reboot (jmp 0), обслуживание (тест реле,
@@ -50,7 +51,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "7.95";
+    const char FW_VERSION[] = "8.0";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -111,7 +112,7 @@
     const uint32_t     PEER_LOST_MS     = 5000;  // нет пакетов → peerAlive=false
     const uint8_t      PEER_MAGIC0      = 0xC6;
     const uint8_t      PEER_MAGIC1      = 0x24;
-    const uint8_t      PEER_PKT_LEN     = 5;     // magic0, magic1, band, port, hears
+    const uint8_t      PEER_PKT_LEN     = 6;     // magic0, magic1, band, port, hears|held, claim
     const uint16_t     PEER_WAIT_MS     = 2000;  // холодный старт: ждать пира
     const uint32_t     TEST_MODE_MS     = 300000;// авто-выход из теста реле, 5 мин
 
@@ -207,6 +208,7 @@
     // Мультибанд: наши маски портов-участников и группы, занятые пиром
     uint32_t      mbMask[MB_GROUPS];
     uint8_t       peerHeld = 0;         // sticky, как peerBand
+    uint8_t       peerClaim = 0;        // sticky: заявки пира на mb-группы
     bool      rebootPending = false; // /reboot: jmp 0 после отправки ответа
     bool          beat     = false;  // мигающая * на LCD
     unsigned long lastBeat = 0;
@@ -488,6 +490,10 @@
       return (peerGone && !peerAlive) ? 0 : peerHeld;
     }
 
+    uint8_t activePeerClaim() {        // заявки пира с учётом ручного съёма
+      return (peerGone && !peerAlive) ? 0 : peerClaim;
+    }
+
     bool mbConflict() {                // обе станции реально держат одну группу
       return (mbHeld() & activePeerHeld()) != 0;
     }
@@ -499,29 +505,54 @@
       return -1;
     }
 
-    // Порт запрещён к выбору: входит в группу, занятую пиром
-    bool mbBlocked(uint8_t b, uint8_t p) {
-      uint8_t held = activePeerHeld();
-      if (!held) return false;
-      uint32_t bit = 1UL << (b * PORT_COUNT + p);
-      for (uint8_t g = 0; g < MB_GROUPS; g++)
-        if ((held >> g & 1) && (mbMask[g] & bit)) return true;
-      return false;
+    uint8_t mbWanted() {               // группа желаемого порта
+      if (curBand < 0 || curPort < 0) return 0;
+      int8_t g = mbGroupOf((uint8_t)curBand, (uint8_t)curPort);
+      return (g >= 0) ? (uint8_t)(1 << g) : 0;
     }
 
-    // Наш желаемый выбор попал в группу, занятую пиром. Мы ещё НЕ стоим
-    // на нём (applied != cur) → просто не применяемся: отбирать группу
-    // у держащего пира нельзя — два реле на одной антенне под TX.
-    // IP tie-break только при applied == cur: обе платы УЖЕ стоят в
-    // одной группе (двойной cold boot, peerHeld пришёл после применения)
-    // — младший по IP разжимает, детерминированный победитель.
-    bool mbYield() {
-      if (curBand < 0 || curPort < 0 || !peerHeld) return false;
+    uint8_t mbClaim() {                // заявляем то, что ещё не держим
+      if (testMode || txHold) return 0;
+      return (uint8_t)(mbWanted() & ~mbHeld() & 0x7F);
+    }
+
+    // Порт запрещён к выбору: группа занята пиром или он выигрывает заявку
+    bool mbBlocked(uint8_t b, uint8_t p) {
+      int8_t g = mbGroupOf(b, p);
+      if (g < 0) return false;
       if (peerGone && !peerAlive) return false;
-      if (!mbBlocked((uint8_t)curBand, (uint8_t)curPort)) return false;
-      if (appliedBand != curBand || appliedPort != curPort) return true;
+      uint8_t bit = (uint8_t)(1 << g);
+      if (activePeerHeld() & bit) return true;      // пир реально держит
+      if (!(activePeerClaim() & bit)) return false;
+      if (mbHeld() & bit) return false;             // мы держим — заявка не снимает
+      if (!peerAlive) return true;                  // офлайн-заявка консервативна
       IPAddress me = myIP[0] ? myIP : FALLBACK_IP;
-      return !(me[3] <= peerIP[3]);
+      return me[3] > peerIP[3];                     // оба заявляют — младший уступает
+    }
+
+    // Наш желаемый выбор попал в группу, занятую или заявленную пиром.
+    // Иерархия: держу > заявляю. Если пир держит, а мы нет — уступаем;
+    // если обе держим одну группу — уступает больший IP; если пир только
+    // заявляет, а мы держим — остаёмся; обе заявки — уступает больший IP.
+    bool mbYield() {
+      if (curBand < 0 || curPort < 0) return false;
+      int8_t g = mbGroupOf((uint8_t)curBand, (uint8_t)curPort);
+      if (g < 0) return false;
+      if (peerGone && !peerAlive) return false;
+      uint8_t bit = (uint8_t)(1 << g);
+      bool weHold = (appliedBand == curBand && appliedPort == curPort);
+      bool weHoldGroup = (mbHeld() & bit) != 0;
+      IPAddress me = myIP[0] ? myIP : FALLBACK_IP;
+      if (activePeerHeld() & bit) {
+        if (weHold) return me[3] > peerIP[3];       // обе держим — больший уступает
+        return true;                                // пир держит, мы нет
+      }
+      if (activePeerClaim() & bit) {
+        if (weHoldGroup) return false;              // мы держим — заявка не снимает
+        if (!peerAlive) return true;                // офлайн-заявка консервативна
+        return me[3] > peerIP[3];                   // обе заявляют — младший уступает
+      }
+      return false;
     }
 
     uint8_t blockReason() {
@@ -842,7 +873,7 @@
         case BLK_NO_BAND: c.print(F("нет сигнала диапазона")); break;
         case BLK_TX: c.print(F("TX — переключение после приёма")); break;
         case BLK_BAND: c.print(F("диапазон занят второй станцией")); break;
-        case BLK_MB: c.print(F("антенна занята второй станцией")); break;
+        case BLK_MB: c.print(F("антенна занята или заявлена второй станцией")); break;
         case BLK_BOOT: c.print(F("ожидание второй станции")); break;
         case BLK_TEST: c.print(F("тест реле")); break;
         case BLK_SRC: c.print(F("другой диапазон")); break;
@@ -984,7 +1015,8 @@
       uint8_t br = blockReason();
       bool hardLock = (br == BLK_TX || br == BLK_BOOT ||
                        br == BLK_TEST || br == BLK_BAND);
-      uint8_t peerGroups = activePeerHeld();
+      uint8_t peerHeldMask = activePeerHeld();
+      uint8_t peerClaimMask = activePeerClaim();
 
       c.print(F("<div id=lost>НЕТ СВЯЗИ С УСТРОЙСТВОМ</div><div class=wrap>"
                 "<header class=topbar><div class=brand>"
@@ -1021,7 +1053,7 @@
                 "Коммутация остаётся заблокированной до подтверждения приёма.<br>"
                 "<button type=button onclick='txc()'>НЕТ ПЕРЕДАЧИ — СНЯТЬ БЛОКИРОВКУ</button></div>"));
       if (conflict) c.print(F("<div class='alert bad show'>ДИАПАЗОН ЗАНЯТ ВТОРОЙ СТАНЦИЕЙ</div>"));
-      if (mbYield()) c.print(F("<div class='alert warn show'>АНТЕННА ЗАНЯТА ВТОРОЙ СТАНЦИЕЙ</div>"));
+      if (mbYield()) c.print(F("<div class='alert warn show'>АНТЕННА ЗАНЯТА ИЛИ ЗАЯВЛЕНА ВТОРОЙ СТАНЦИЕЙ</div>"));
       if (mbConflict()) c.print(F("<div class='alert bad show'>КОНФЛИКТ МУЛЬТИБАНД-АНТЕННЫ</div>"));
       if (testMode) c.print(F("<div class='alert warn show'>ТЕСТ РЕЛЕ — ШТАТНАЯ КОММУТАЦИЯ ОТКЛЮЧЕНА</div>"));
 
@@ -1099,7 +1131,9 @@
                       p == (uint8_t)appliedPort);
           int8_t mbg = mbGroupOf((uint8_t)showBand, p);
           bool mbb = mbBlocked((uint8_t)showBand, p);
-          bool grpConf = act && mbg >= 0 && ((peerGroups >> mbg) & 1);
+          bool peerHeldG = mbg >= 0 && ((peerHeldMask >> mbg) & 1);
+          bool peerClaimG = mbg >= 0 && ((peerClaimMask >> mbg) & 1);
+          bool grpConf = act && peerHeldG;
           c.print(F("<button type=button class='portbtn "));
           c.print(grpConf ? F("conflict") : act ? F("on") : mbb ? F("busy") : F("off"));
           c.print(F("'"));
@@ -1122,7 +1156,9 @@
           c.print(F("<span class=pstate>"));
           if (grpConf) c.print(F("КОНФЛИКТ"));
           else if (act) c.print(F("✓ ПОДКЛЮЧЕНА"));
-          else if (mbb) c.print(F("ЗАНЯТА ВТОРОЙ СТАНЦИЕЙ"));
+          else if (mbb && peerHeldG) c.print(F("ЗАНЯТА ВТОРОЙ СТАНЦИЕЙ"));
+          else if (mbb && peerClaimG) c.print(F("ЗАЯВКА ВТОРОЙ СТАНЦИИ"));
+          else if (mbb) c.print(F("НЕДОСТУПНА"));
           else c.print(F("СВОБОДНА"));
           c.print(F("</span></button>"));
         }
@@ -1162,10 +1198,11 @@
         for (uint8_t g = 0; g < MB_GROUPS; g++) {
           if (!mbMask[g]) continue;
           bool mine = ours >> g & 1;
-          bool theirs = peerGroups >> g & 1;
-          bool conf = mine && theirs;
+          bool held = peerHeldMask >> g & 1;
+          bool claim = peerClaimMask >> g & 1;
+          bool conf = mine && held;
           c.print(F("<div class='mbcard "));
-          c.print(conf ? F("conflict") : mine ? F("on") : theirs ? F("busy") : F("off"));
+          c.print(conf ? F("conflict") : mine ? F("on") : held ? F("busy") : claim ? F("busy") : F("off"));
           c.print(F("'>Группа "));
           c.print(g);
           c.print(F(": "));
@@ -1174,7 +1211,8 @@
             c.print(F("наша — ")); c.print(BAND_NAMES[appliedBand]); c.print(F(" · "));
             if (labels[appliedBand][appliedPort][0]) c.print(labels[appliedBand][appliedPort]);
             else { c.print('P'); c.print(appliedPort + 1); }
-          } else if (theirs) c.print(F("занята второй станцией"));
+          } else if (held) c.print(F("занята второй станцией"));
+          else if (claim) c.print(F("заявка второй станции"));
           else c.print(F("свободна"));
           c.print(F("</div>"));
         }
@@ -1219,7 +1257,7 @@
                 "}else if(j.band>=0){"
                 "var w=j.blk==2?'TX — переключение после приёма':"
                 "j.blk==3?'диапазон занят второй станцией':"
-                "j.blk==4?'антенна занята второй станцией':"
+                "j.blk==4?'антенна занята или заявлена второй станцией':"
                 "j.blk==5?'ожидание второй станции':"
                 "j.blk==6?'тест реле':"
                 "j.blk==7?'другой диапазон':'нет подключения';"
@@ -1415,6 +1453,7 @@
       peerBand = -1;
       peerPort = -1;
       peerHeld = 0;
+      peerClaim = 0;
     }
 
     void peerReceive() {
@@ -1444,11 +1483,14 @@
           lcdDirty = true;
         }
         // p[4]: bit0 = «я вас слышу», биты 1-7 = маска занятых mb-групп
+        // p[5]: биты 0-6 = маска заявок на mb-группы
         bool hears = (p[4] & 1) != 0;
         uint8_t held = p[4] >> 1;
+        uint8_t claim = p[5] & 0x7F;
         if (b == peerBand && pp == peerPort && hears == peerHearsUs &&
-            held == peerHeld) continue;
-        peerBand = b; peerPort = pp; peerHearsUs = hears; peerHeld = held;
+            held == peerHeld && claim == peerClaim) continue;
+        peerBand = b; peerPort = pp; peerHearsUs = hears;
+        peerHeld = held; peerClaim = claim;
         stateVer++;
         lcdDirty = true;              // конфликт мог появиться/исчезнуть
       }
@@ -1469,7 +1511,8 @@
       int8_t sp = (appliedBand >= 0) ? appliedPort : (int8_t)-1;
       const uint8_t p[PEER_PKT_LEN] = {PEER_MAGIC0, PEER_MAGIC1, (uint8_t)sb,
                                       (uint8_t)sp,
-                                      (uint8_t)(peerAlive | (mbHeld() << 1))};
+                                      (uint8_t)(peerAlive | (mbHeld() << 1)),
+                                      (uint8_t)mbClaim()};
       if (udp.beginPacket(peerIP, PEER_PORT)) {
         udp.write(p, sizeof(p));
         if (!udp.endPacket()) logEv('p', 1, 0);   // TX не ушёл
@@ -1916,13 +1959,13 @@
                 "контроллер 6×2 или DXLog.</td></tr>"
                 "<tr><td class=g>антенны</td><td>карточки портов: номер P1–P4, "
                 "название, группа и состояние. Зелёная = подключена; синяя = "
-                "занята второй станцией; красная = конфликт. Названия меняются "
-                "в <b>Настройки → НАЗВАНИЯ АНТЕНН</b>.</td></tr>"
+                "занята или заявлена второй станцией; красная = конфликт. "
+                "Названия меняются в <b>Настройки → НАЗВАНИЯ АНТЕНН</b>.</td></tr>"
                 "<tr><td class=g>2 место</td><td>панель второй станции: OFFLINE "
                 "(последний диапазон и липкая блокировка) / на связи / заявка; "
                 "«нас не слышит» — односторонняя связь.</td></tr>"
                 "<tr><td class=g>баннеры</td><td><b>ДИАПАЗОН ЗАНЯТ ВТОРОЙ "
-                "СТАНЦИЕЙ</b>, <b>АНТЕННА ЗАНЯТА ВТОРОЙ СТАНЦИЕЙ</b>, "
+                "СТАНЦИЕЙ</b>, <b>АНТЕННА ЗАНЯТА ИЛИ ЗАЯВЛЕНА ВТОРОЙ СТАНЦИЕЙ</b>, "
                 "<b>КОНФЛИКТ МУЛЬТИБАНД-АНТЕННЫ</b>, <b>ТЕСТ РЕЛЕ</b>, "
                 "<b>TX — ПЕРЕДАЧА...</b>, <b>СВЯЗЬ С DXLog ПОТЕРЯНА...</b>, "
                 "<b>НЕТ СВЯЗИ С УСТРОЙСТВОМ</b>.</td></tr>"

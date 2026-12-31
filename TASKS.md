@@ -1,3 +1,15 @@
+# TASKS: mega_web v8.0 — предварительные заявки мультибанд-групп (31.12.2026)
+
+- [x] Протокол 6 байт: `p[5]` = claim mask; `PEER_PKT_LEN=6`
+- [x] `mbWanted`/`mbClaim`, `peerClaim`, `activePeerClaim`; сброс в `peerForget`
+- [x] `mbYield`: held > claim > tie-break по IP; офлайн-заявка консервативна
+- [x] `mbBlocked` и UI: учёт held/claim, «заявка второй станции» в сводке/карточках
+- [x] Версия 8.0, MANUAL (протокол), AGENTS.md, avr-g++ -fsyntax-only, JS-моки
+- [ ] Проверка на двух платах: cold boot разных диапазонов одной группы;
+  пир держит/заявляет и пропал; асимметричная связь; без ВЧ-мощности
+
+---
+
 # TASKS: mega_web v7.95 — фиксы ревью v7.6 (31.12.2026)
 
 - [x] `sendHead`: `Cache-Control: no-store...` + `Pragma: no-cache`

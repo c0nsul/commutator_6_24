@@ -4,7 +4,10 @@
 - Любые правки прошивки → **версия +0.1**.
 - `mega_web`: менять `FW_VERSION` (одно место) + строку `Версия:` в шапке файла.
   Версия выводится: LCD при загрузке, `/`, `/settings`, `/api/state` (`"fw"`), Serial.
-- Текущая версия: mega_web **v7.95** (фиксы ревью v7.6: `sendHead` отдаёт
+- Текущая версия: mega_web **v8.0** (протокол 6 байт: `p[5]` — маска
+  заявок мультибанд-групп; `peerClaim`/`mbClaim`, арбитраж held > claim >
+  tie-break по IP; `mbBlocked`/UI учитывают заявки; v8.0 не совместима
+  с v7.x — прошивать обе. **v7.95**: фиксы ревью v7.6: `sendHead` отдаёт
   `Cache-Control: no-store...` + `Pragma: no-cache`; `lcdDirty` при любом
   изменении `catFreqHz`; отдельные rate-limit классы `RL_C_DBG` для
   `/debuglog` и `RL_C_DSTATE` для `/dstate`. **v7.9**: рабочий экран оператора:
@@ -75,7 +78,7 @@
   выходные реле диапазона A0–A5 HIGH-активные; липкий peerBand + peerGone;
   **`/debug` — кольцевой лог в .noinit** с seq-хронологией +
   шапка up/rst/netr/sk/pa/miss/tx/rx/cf/txh/cip/cd) (только статика; обмен между платами —
-  UDP :8888, несовместим с v4.4 → прошивать обе; watchdog в режиме
+  UDP :8888, пакет 6 байт с v8.0 (заявки mb) → с v7.x несовместим, прошивать обе; watchdog в режиме
   прерывания + чёрный ящик `rst`/`hang` в `.noinit`; LCD маркеры
   `TX/CAT/!/HLD/NOCAT` + `*`;
   веб-ответы через буфер `BufOut`; W5100: 4 сокета, sockJanitor не трогает
