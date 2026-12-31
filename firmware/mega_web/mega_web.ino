@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 8.2 (31.12.2026)
+    * Версия: 8.3 (31.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -53,7 +53,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "8.2";
+    const char FW_VERSION[] = "8.3";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -115,7 +115,7 @@
     const uint32_t     PEER_LOST_MS     = 5000;  // нет пакетов → peerAlive=false
     const uint8_t      PEER_MAGIC0      = 0xC6;
     const uint8_t      PEER_MAGIC1      = 0x24;
-    const uint8_t      PEER_PKT_LEN     = 6;     // magic0, magic1, band, port, hears|held, claim
+    const uint8_t      PEER_PKT_LEN     = 8;     // magic0/1, band, port, hears|held, claim, cfgVer, cfgCrc
     const uint16_t     PEER_WAIT_MS     = 2000;  // холодный старт: ждать пира
     const uint32_t     TEST_MODE_MS     = 300000;// авто-выход из теста реле, 5 мин
 
@@ -149,7 +149,7 @@
 
     const uint8_t  EE_MAGIC0   = 0xC6;
     const uint8_t  EE_MAGIC1   = 0x24;
-    const uint8_t  EE_VER      = 3;   // v3: +mbMask (416..443); миграция v2→v3 в cfgLoad
+    const uint8_t  EE_VER      = 4;   // v4: +cfgVer(444)/role(445); миграции в cfgLoad
     const uint16_t EE_WEBBAND  = 3;
     const uint16_t EE_LASTPORT = 4;
     const uint16_t EE_IP       = 10;
@@ -159,6 +159,8 @@
     const uint16_t EE_GONE     = 408;   // = EE_LABELS + BAND*PORT*LABEL_LEN
     const uint16_t EE_CAT      = 412;   // catIP: источник DXLog (4 байта)
     const uint16_t EE_MB       = 416;   // mbMask[7] по 4 байта → 416..443
+    const uint16_t EE_CFGVER   = 444;   // версия синхронизируемого конфига (labels+mbMask)
+    const uint16_t EE_ROLE     = 445;   // роль станции: 0=RUN, 1=MULT
     const uint8_t  LABEL_LEN   = 16;   // 15 символов + '\0'
 
     // ------------------------- СОСТОЯНИЕ -------------------------
@@ -181,7 +183,12 @@
     int8_t    peerBand = -1;         // ЛИПКИЙ: последний известный диапазон пира —
                                     // при потере связи остаётся занятым до
                                     // возврата пира или флага peerGone
-    int8_t    peerPort = -1;           // выбранный порт у пира (для строки «2 место»)
+    int8_t    peerPort = -1;           // выбранный порт у пира (для строки роли RUN/MULT)
+    uint8_t   myRole = 0;            // 0=RUN, 1=MULT — роль ЭТОЙ станции (не синхронизируется!)
+    uint8_t   cfgVer = 1;            // версия синхронизируемого конфига labels+mbMask
+    uint8_t   cfgCrc = 0;            // CRC8 labels+mbMask, перевычисляется при изменении
+    uint8_t   peerCfgVer = 0, peerCfgCrc = 0;   // из пакета пира p[6]/p[7]
+    unsigned long lastCfgPullMs = 0; // rate-limit попыток синхронизации
     bool      peerAlive = false;       // пакеты пира приходят (< PEER_LOST_MS)
     bool      peerGone  = false;       // оператор: пир выключен физически (EEPROM)
     uint32_t  bootGraceUntil = 0;      // холодный старт: до пакета пира или +2с
@@ -333,6 +340,40 @@
       mac[3] = random(256); mac[4] = random(256); mac[5] = random(256);
     }
 
+    // Роль отображается словами RUN/MULT: своя — из EEPROM, пира — как
+    // противоположная (две станции, одна RUN и одна MULT). Бит в протоколе
+    // не нужен: при ошибочно одинаковой настройке подпись пира будет неверной,
+    // но логика арбитража от роли не зависит.
+    const char* ownRoleName()  { return myRole ? "MULT" : "RUN"; }
+    const char* peerRoleName() { return myRole ? "RUN"  : "MULT"; }
+
+    // CRC8 (poly 0x07) по labels + mbMask — детект расхождения конфигов.
+    // Считается только при изменении (cfgTouch/cfgLoad/применение sync),
+    // перепроверять каждые 300 мс в peerSend не нужно.
+    uint8_t cfgCrcCalc() {
+      uint8_t crc = 0;
+      const uint8_t* d = (const uint8_t*)labels;
+      for (uint16_t i = 0; i < sizeof(labels); i++) {
+        crc ^= d[i];
+        for (uint8_t b = 0; b < 8; b++)
+          crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
+      }
+      for (uint8_t g = 0; g < MB_GROUPS; g++)
+        for (uint8_t i = 0; i < 4; i++) {
+          crc ^= (uint8_t)(mbMask[g] >> (8 * i));
+          for (uint8_t b = 0; b < 8; b++)
+            crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
+        }
+      return crc;
+    }
+
+    // Любая локальная правка labels/mbMask: версия++ → пир увидит и стянет.
+    void cfgTouch() {
+      cfgVer++;
+      cfgCrc = cfgCrcCalc();
+      EEPROM.update(EE_CFGVER, cfgVer);
+    }
+
     void cfgSaveAll() {
       EEPROM.update(0, EE_MAGIC0);
       EEPROM.update(1, EE_MAGIC1);
@@ -355,6 +396,8 @@
             EEPROM.update(EE_LABELS + (b * PORT_COUNT + p) * LABEL_LEN + i,
                           labels[b][p][i]);
       EEPROM.update(EE_GONE, peerGone ? 1 : 0);
+      EEPROM.update(EE_CFGVER, cfgVer);
+      EEPROM.update(EE_ROLE, myRole);
     }
 
     void cfgDefaults() {
@@ -367,6 +410,8 @@
       genMac();
       memset(labels, 0, sizeof(labels));
       peerGone = false;
+      cfgVer = 1;
+      myRole = 0;                    // RUN по умолчанию
     }
 
     void cfgLoad() {
@@ -412,6 +457,28 @@
         for (uint8_t i = 0; i < 6; i++) EEPROM.update(EE_MAC + i, mac[i]);
       }
       peerGone = (EEPROM.read(EE_GONE) == 1);
+      if (ver < 4) {
+        // Миграция v3→v4: cfgVer/role раньше не писались (мусор/0xFF).
+        // Bootstrap-синхронизация: если на плате уже есть лейблы/маски,
+        // даём версию 10, пустой — 1: первая же синхронизация потечёт
+        // ОТ настроенной платы К пустой, а не наоборот (иначе tie-break
+        // по IP мог затереть только что созданные группы пустым конфигом
+        // соседа). Обе настроены по-разному — tie-break по IP, как всегда.
+        bool hasCfg = false;
+        for (uint16_t a = EE_LABELS; a < EE_LABELS + 384 && !hasCfg; a++)
+          if (EEPROM.read(a) != 0) hasCfg = true;
+        for (uint16_t a = EE_MB; a < EE_MB + 28 && !hasCfg; a++)
+          if (EEPROM.read(a) != 0) hasCfg = true;
+        cfgVer = hasCfg ? 10 : 1;
+        myRole = 0;
+        EEPROM.update(EE_CFGVER, cfgVer);
+        EEPROM.update(EE_ROLE, myRole);
+        EEPROM.update(2, EE_VER);
+      } else {
+        cfgVer = EEPROM.read(EE_CFGVER);
+        myRole = EEPROM.read(EE_ROLE);
+        if (myRole > 1) myRole = 0;
+      }
       for (uint8_t b = 0; b < BAND_COUNT; b++)
         for (uint8_t p = 0; p < PORT_COUNT; p++) {
           for (uint8_t i = 0; i < LABEL_LEN; i++)
@@ -419,6 +486,7 @@
           labels[b][p][LABEL_LEN - 1] = 0;
           sanitizeLabel(labels[b][p]);       // мусор EEPROM не уходит в HTML
         }
+      cfgCrc = cfgCrcCalc();
     }
 
     void saveLabel(uint8_t b, uint8_t p) {
@@ -946,9 +1014,9 @@
       switch (r) {
         case BLK_NO_BAND: c.print(F("нет сигнала диапазона")); break;
         case BLK_TX: c.print(F("TX — переключение после приёма")); break;
-        case BLK_BAND: c.print(F("диапазон занят второй станцией")); break;
-        case BLK_MB: c.print(F("антенна занята или заявлена второй станцией")); break;
-        case BLK_BOOT: c.print(F("ожидание второй станции")); break;
+        case BLK_BAND: c.print(F("диапазон занят ")); c.print(peerRoleName()); break;
+        case BLK_MB: c.print(F("антенна занята или заявлена ")); c.print(peerRoleName()); break;
+        case BLK_BOOT: c.print(F("ожидание ")); c.print(peerRoleName()); break;
         case BLK_TEST: c.print(F("тест реле")); break;
         case BLK_SRC: c.print(F("другой диапазон")); break;
         default: c.print(F("нет подключения")); break;
@@ -1110,9 +1178,9 @@
       c.print(!peerAlive ? (peerBand >= 0 ? F("warn") : F("off"))
               : !peerHearsUs ? F("warn") : F("peer"));
       c.print(F("'>"));
-      if (!peerAlive) c.print(peerBand >= 0 ? F("○ 2 МЕСТО OFFLINE") : F("○ 2 МЕСТО"));
-      else if (!peerHearsUs) c.print(F("● 2 МЕСТО 1W"));
-      else c.print(F("● 2 МЕСТО"));
+      if (!peerAlive) { c.print(F("○ ")); c.print(peerRoleName()); if (peerBand >= 0) c.print(F(" OFFLINE")); }
+      else if (!peerHearsUs) { c.print(F("● ")); c.print(peerRoleName()); c.print(F(" 1W")); }
+      else { c.print(F("● ")); c.print(peerRoleName()); }
       c.print(F("</span></div><nav class=nav><a href='/settings'>Настройки</a>"
                 "<a href='/help'>Помощь</a></nav></header>"));
 
@@ -1187,7 +1255,7 @@
         c.print(F("</b><span>"));
         if (conf) c.print(F("КОНФЛИКТ"));
         else if (ours) c.print(F("МЫ"));
-        else if (peer) c.print(F("⛔ 2 МЕСТО"));
+        else if (peer) { c.print(F("⛔ ")); c.print(peerRoleName()); }
         else if (req) c.print(F("ЗАПРОШЕН"));
         else c.print(F("СВОБОДЕН"));
         c.print(F("</span></div>"));
@@ -1228,8 +1296,8 @@
           c.print(F("<span class=pstate>"));
           if (grpConf) c.print(F("КОНФЛИКТ"));
           else if (act) c.print(F("✓ ПОДКЛЮЧЕНА"));
-          else if (mbb && peerHeldG) c.print(F("ЗАНЯТА ВТОРОЙ СТАНЦИЕЙ"));
-          else if (mbb && peerClaimG) c.print(F("ЗАЯВКА ВТОРОЙ СТАНЦИИ"));
+          else if (mbb && peerHeldG) { c.print(F("ЗАНЯТА ")); c.print(peerRoleName()); }
+          else if (mbb && peerClaimG) { c.print(F("ЗАЯВКА ")); c.print(peerRoleName()); }
           else if (mbb) c.print(F("НЕДОСТУПНА"));
           else c.print(F("СВОБОДНА"));
           c.print(F("</span></button>"));
@@ -1241,7 +1309,9 @@
       c.print(F("<section class='peerpanel "));
       if (!peerAlive || !peerHearsUs) c.print(F("warn"));
       else c.print(F("ok"));
-      c.print(F("'><div class=pk>ВТОРАЯ СТАНЦИЯ</div><div class=pv>"));
+      c.print(F("'><div class=pk>"));
+      c.print(peerRoleName());
+      c.print(F("</div><div class=pv>"));
       if (!peerAlive) c.print(F("○ OFFLINE"));
       else c.print(F("● НА СВЯЗИ"));
       c.print(F("</div><div class=ps>"));
@@ -1250,7 +1320,7 @@
           c.print(F("Последний диапазон: ")); c.print(BAND_NAMES[peerBand]);
           if (peerPort >= 0) { c.print(F(" · P")); c.print(peerPort + 1); }
           c.print(peerGone ? F(" · блокировка снята") : F(" · блокировка сохраняется"));
-        } else if (peerGone) c.print(F("Вторая станция отключена вручную"));
+        } else if (peerGone) { c.print(peerRoleName()); c.print(F(" отключена вручную")); }
         else c.print(F("Пакетов нет"));
       } else if (peerBand < 0) c.print(F("Диапазон не выбран"));
       else {
@@ -1283,8 +1353,8 @@
             c.print(F("наша — ")); c.print(BAND_NAMES[appliedBand]); c.print(F(" · "));
             if (labels[appliedBand][appliedPort][0]) c.print(labels[appliedBand][appliedPort]);
             else { c.print('P'); c.print(appliedPort + 1); }
-          } else if (held) c.print(F("занята второй станцией"));
-          else if (claim) c.print(F("заявка второй станции"));
+          } else if (held) { c.print(F("занята ")); c.print(peerRoleName()); }
+          else if (claim) { c.print(F("заявка ")); c.print(peerRoleName()); }
           else c.print(F("свободна"));
           c.print(F("</div>"));
         }
@@ -1305,7 +1375,9 @@
       buildState(state, sizeof(state));
       c.print(F("],I="));
       c.print(state);
-      c.print(F(";function $(i){return document.getElementById(i)}"
+      c.print(F(";var PN='"));
+      c.print(peerRoleName());
+      c.print(F("';function $(i){return document.getElementById(i)}"
                 "function SX(i,v){$(i).textContent=v}"
                 "function FMT(n){var s=''+n,o='';while(s.length>3){o='.'+s.slice(-3)+o;s=s.slice(0,-3)}return s+o}"
                 "function U(j){document.body.classList.toggle('tx',!!j.txh);"
@@ -1320,7 +1392,7 @@
                 "var b=N[j.band],ab=N[j.ab],bc=$('bandCard'),bs='',bw=0;"
                 "if(j.ab>=0){"
                 "if(j.band==j.ab&&j.port==j.ap){"
-                "if(j.hw)bs='от контроллера';"
+                "if(j.hw)bs='HW BAND SIGNAL';"
                 "else if(j.cb>=0)bs='по частоте из DXLog';"
                 "else{bs='нет сигнала диапазона — остаётся последний';bw=1}"
                 "}else if(j.band>=0){bs='запрошен '+b+(j.port>=0?' P'+(j.port+1):'');bw=1}"
@@ -1328,9 +1400,9 @@
                 "SX('bandVal',ab);SX('bandSub',bs);bc.className='hcard band'+(bw?' warn':'');"
                 "}else if(j.band>=0){"
                 "var w=j.blk==2?'TX — переключение после приёма':"
-                "j.blk==3?'диапазон занят второй станцией':"
-                "j.blk==4?'антенна занята или заявлена второй станцией':"
-                "j.blk==5?'ожидание второй станции':"
+                "j.blk==3?'диапазон занят '+PN:"
+                "j.blk==4?'антенна занята или заявлена '+PN:"
+                "j.blk==5?'ожидание '+PN:"
                 "j.blk==6?'тест реле':"
                 "j.blk==7?'другой диапазон':'нет подключения';"
                 "SX('bandVal',b);SX('bandSub',w);bc.className='hcard band warn';"
@@ -1473,12 +1545,13 @@
       c.print(F("<section class=sec style='margin-top:0'><div class=sec-k>"
                 "<b>Сеть</b><span>IP / пир / DXLog</span></div>"));
 
-      char buf[96];
+      char buf[160];
       IPAddress lip = Ethernet.localIP();
       snprintf(buf, sizeof(buf),
               "<div class=card><div class=row><span class=lbl>Текущий IP</span>"
-              "<b>%u.%u.%u.%u</b><span class=note>прошивка v%s</span></div>",
-              lip[0], lip[1], lip[2], lip[3], FW_VERSION);
+              "<b>%u.%u.%u.%u</b><span class=note>прошивка v%s · cfg v%u %02x%s</span></div>",
+              lip[0], lip[1], lip[2], lip[3], FW_VERSION, cfgVer, cfgCrc,
+              !peerAlive ? "" : (peerCfgCrc == cfgCrc) ? " · sync OK" : " · sync расходится");
       c.print(buf);
       if (effectiveIP() == peerIP)
         c.print(F("<div class=warnline>ВНИМАНИЕ: наш IP совпадает с IP пира — конфликты не арбитруются!</div>"));
@@ -1498,13 +1571,27 @@
       ipInputs(c, "a", catIP);
       c.print(F("<button class=primary>Сохранить</button></div></form>"
                 "<div class=note>0.0.0.0 = auto-lock первого DXLog; для двух ПК "
-                "лучше задать CAT IP явно</div></div></section>"
+                "лучше задать CAT IP явно</div></div>"
+                "<div class=card><form action='/setrole'><div class=row>"
+                "<span class=lbl>Эта станция</span>"
+                "<label><input type=radio name=r value=0"));
+      if (!myRole) c.print(F(" checked"));
+      c.print(F("> RUN</label><label><input type=radio name=r value=1"));
+      if (myRole) c.print(F(" checked"));
+      c.print(F("> MULT</label><button class=primary>Сохранить</button></div></form>"
+                "<div class=note>Названия антенн и мультибанд-группы синхронизируются "
+                "между платами автоматически (правка на любой стороне); роль — нет</div>"
+                "</div></section>"
 
-                "<section class=sec><div class=sec-k><b>Вторая станция</b></div>"
+                "<section class=sec><div class=sec-k><b>Станция "));
+      c.print(peerRoleName());
+      c.print(F("</b></div>"
                 "<div class=card><form action='/setgone'><div class=row><label>"
                 "<input type=checkbox name=on value=1"));
       if (peerGone) c.print(F(" checked"));
-      c.print(F("> второй CPU выключен физически (снять блокировку диапазона)"
+      c.print('>');
+      c.print(peerRoleName());
+      c.print(F(" выключена физически (снять блокировку диапазона)"
                 "</label><button class=primary>Сохранить</button></div></form>"
                 "<div class=row><button onclick=\"testP()\">Тест связи с пиром</button></div>"
                 "<pre id=tr></pre></div></section>"
@@ -1592,6 +1679,10 @@
         bool hears = (p[4] & 1) != 0;
         uint8_t held = p[4] >> 1;
         uint8_t claim = p[5] & 0x7F;
+        // p[6]/p[7]: версия и CRC конфига пира — решаем, не стянуть ли его
+        // labels+mbMask (cfgSyncTick); на состояние веба не влияют.
+        peerCfgVer = p[6];
+        peerCfgCrc = p[7];
         if (b == peerBand && pp == peerPort && hears == peerHearsUs &&
             held == peerHeld && claim == peerClaim) continue;
         peerBand = b; peerPort = pp; peerHearsUs = hears;
@@ -1617,7 +1708,7 @@
       const uint8_t p[PEER_PKT_LEN] = {PEER_MAGIC0, PEER_MAGIC1, (uint8_t)sb,
                                       (uint8_t)sp,
                                       (uint8_t)(peerAlive | (mbHeld() << 1)),
-                                      (uint8_t)mbClaim()};
+                                      (uint8_t)mbClaim(), cfgVer, cfgCrc};
       if (udp.beginPacket(peerIP, PEER_PORT)) {
         udp.write(p, sizeof(p));
         if (!udp.endPacket()) logEv('p', 1, 0);   // TX не ушёл
@@ -1629,6 +1720,147 @@
       peerReceive();
       if (wasOffline && peerAlive) peerTxNow = true;  // сразу ответить
       if (peerAlive && millis() - lastPeerRx > PEER_LOST_MS) peerReset();
+    }
+
+    // ------------------------- СИНХРОНИЗАЦИЯ КОНФИГА -------------------------
+    // labels + mbMask считаются ОБЩИМИ для обеих плат (симметричная разводка
+    // антенн). Пакет пира несёт cfgVer/cfgCrc (p[6]/p[7]). CRC разошёлся:
+    // большая cfgVer (serial-арифметика uint8) — источник; при равных версиях
+    // источник — плата с меньшим IP. Проигравший стягивает /cfgdata по HTTP
+    // и применяет целиком вместе с версией → обе сходятся детерминированно.
+    // НЕ синхронизируются (идентичность станции): IP, роль RUN/MULT, catIP,
+    // peerGone, lastPort.
+
+    const uint16_t CFG_PAYLOAD = sizeof(labels) + MB_GROUPS * 4;   // 384+28=412
+    uint8_t cfgStage[CFG_PAYLOAD];      // буфер приёма sync (static — не стек)
+
+    uint8_t crc8mem(uint8_t crc, uint8_t v) {
+      crc ^= v;
+      for (uint8_t b = 0; b < 8; b++)
+        crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
+      return crc;
+    }
+
+    int8_t hexNibble(char c) {
+      if (c >= '0' && c <= '9') return c - '0';
+      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+      if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+      return -1;
+    }
+
+    void hexPrint2(Print &c, uint8_t v) {
+      const char* h = "0123456789abcdef";
+      c.write(h[v >> 4]);
+      c.write(h[v & 15]);
+    }
+
+    // /cfgdata — отдача конфига пиру. Маркер CFG1, дальше hex:
+    // 2 байта ver+crc, 384 байта labels, 28 байт mbMask (little-endian).
+    // Пробельные символы приёмник игнорирует — переносы только для читаемости.
+    void sendCfgData(Print &c) {
+      sendHead(c, "200 OK", "text/plain");
+      char b[12];
+      snprintf(b, sizeof(b), "CFG1 %02x%02x\n", cfgVer, cfgCrc);
+      c.print(b);
+      const uint8_t* d = (const uint8_t*)labels;
+      for (uint16_t i = 0; i < sizeof(labels); i++) {
+        if (i && (i % 32) == 0) c.write('\n');
+        hexPrint2(c, d[i]);
+      }
+      c.write('\n');
+      for (uint8_t g = 0; g < MB_GROUPS; g++)
+        for (uint8_t i = 0; i < 4; i++)
+          hexPrint2(c, (uint8_t)(mbMask[g] >> (8 * i)));
+      c.write('\n');
+    }
+
+    // Тянуть конфиг, если: CRC различаются и (у пира версия новее либо при
+    // равных версиях у нас больший IP — меньший IP остаётся источником).
+    // Одинаковые IP (misconfig) → никто не тянет, вечного цикла нет.
+    bool cfgNeedPull() {
+      if (!peerAlive) return false;
+      if (peerCfgCrc == cfgCrc) return false;          // контент совпадает
+      if (peerCfgVer != cfgVer)
+        return (int8_t)(peerCfgVer - cfgVer) > 0;      // serial-newer с wrap
+      return ipKey(effectiveIP()) > ipKey(peerIP);
+    }
+
+    // Синхронный HTTP GET /cfgdata у пира. Пир жив (UDP идёт), ответ обычно
+    // <100 мс; худший случай ограничен дедлайном 2 с (WDT 8 с не задет).
+    // Пока loop занят, наш HTTP встает на эти миллисекунды — операция редкая.
+    bool cfgPullFromPeer() {
+      EthernetClient cli;
+      if (!cli.connect(peerIP, 80)) return false;
+      cli.print(F("GET /cfgdata HTTP/1.0\r\n\r\n"));
+      unsigned long start = millis();
+      uint8_t mi = 0;             // прогресс поиска маркера CFG1
+      uint16_t pos = 0;           // байт полезного потока (0/1=ver/crc, дальше payload)
+      uint8_t hi = 0;
+      bool half = false, done = false;
+      uint8_t head[2];
+      while (!done && millis() - start < 2000) {
+        if (!cli.available()) {
+          if (!cli.connected()) break;
+          continue;
+        }
+        int ch = cli.read();
+        if (ch < 0) continue;
+        if (mi < 4) {
+          const char* mk = "CFG1";
+          mi = ((char)ch == mk[mi]) ? mi + 1 : ((char)ch == 'C' ? 1 : 0);
+          continue;
+        }
+        int8_t nib = hexNibble((char)ch);
+        if (nib < 0) continue;                 // пробелы/переносы строк
+        hi = half ? (uint8_t)((hi << 4) | (uint8_t)nib) : (uint8_t)nib;
+        half = !half;
+        if (half) continue;                    // ждём второй полубайт
+        if (pos < 2) head[pos] = hi;
+        else if ((uint16_t)(pos - 2) < CFG_PAYLOAD) cfgStage[pos - 2] = hi;
+        pos++;
+        if (pos >= (uint16_t)(2 + CFG_PAYLOAD)) done = true;
+      }
+      cli.stop();
+      if (!done) return false;
+      // CRC тела обязан сойтись с объявленным в том же ответе —
+      // иначе обрыв/рассинхрон, применять нельзя.
+      uint8_t crc = 0;
+      for (uint16_t i = 0; i < CFG_PAYLOAD; i++) crc = crc8mem(crc, cfgStage[i]);
+      if (crc != head[1]) return false;
+      // Применение: EEPROM.update пишет только отличающиеся байты, но в худшем
+      // случае это ~413 записей ×3.3 мс ≈ 1.4 с блокировки loop — редкая
+      // разовая операция при расхождении конфигов, WDT 8 с не задет.
+      memcpy(labels, cfgStage, sizeof(labels));
+      for (uint8_t b = 0; b < BAND_COUNT; b++)
+        for (uint8_t p = 0; p < PORT_COUNT; p++) {
+          labels[b][p][LABEL_LEN - 1] = 0;
+          sanitizeLabel(labels[b][p]);          // страховка поверх санитайза пира
+          for (uint8_t i = 0; i < LABEL_LEN; i++)
+            EEPROM.update(EE_LABELS + (b * PORT_COUNT + p) * LABEL_LEN + i,
+                          labels[b][p][i]);
+        }
+      const uint8_t* mp = cfgStage + sizeof(labels);
+      for (uint8_t g = 0; g < MB_GROUPS; g++) {
+        uint32_t m = 0;
+        for (uint8_t i = 0; i < 4; i++) m |= (uint32_t)mp[g * 4 + i] << (8 * i);
+        mbMask[g] = m & 0xFFFFFFUL;
+        for (uint8_t i = 0; i < 4; i++)
+          EEPROM.update(EE_MB + g * 4 + i, (mbMask[g] >> (8 * i)) & 0xFF);
+      }
+      cfgVer = head[0];                          // версию принимаем как есть —
+      cfgCrc = head[1];                          // обе платы сходятся на одной
+      EEPROM.update(EE_CFGVER, cfgVer);
+      stateVer++;
+      lcdDirty = true;
+      return true;
+    }
+
+    void cfgSyncTick() {
+      if (!cfgNeedPull()) return;
+      if (millis() - lastCfgPullMs < 5000) return;   // не чаще раза в 5 с
+      lastCfgPullMs = millis();
+      bool ok = cfgPullFromPeer();
+      logEv('Y', ok ? 1 : 0, ok ? (int8_t)cfgVer : 0);
     }
 
     // ------------------------- CAT: DXLog UDP :12060 -------------------------
@@ -1846,8 +2078,9 @@
                 "<div class=note>Группа = порты одной антенны на тройнике "
                 "(по одному на диапазон). Пока антенна занята — её порты "
                 "блокируются у второй станции. Отметьте НАШИ порты-члены.<br>"
-                "Тот же номер группы настройте и на второй плате — под её "
-                "порты. Пустая группа не действует; «Удалить» = маска 0.</div>"));
+                "Маски и названия антенн синхронизируются между платами "
+                "автоматически — достаточно настроить на одной. "
+                "Пустая группа не действует; «Удалить» = маска 0.</div>"));
 
       char buf[80];
       for (uint8_t g = 0; g < MB_GROUPS; g++) {
@@ -2046,11 +2279,12 @@
                 "P=пир(диапазон,1=жив/0=lost) W=HW-диапазон R=реле(band,port) "
                 "T=тест p=UDP-отправка не удалась B=boot(1=холод) X=рестарт(этап) "
                 "J=JSON усечён C=CAT(band/7=auto-lock/8=снятие TX/9=TX,1=жив/0=lost) c=чужой UDP(октет IP) "
-                "M=мультибанд(группа,1=есть/0=удалена)</details>"
+                "M=мультибанд(группа,1=есть/0=удалена) "
+                "Y=синхронизация конфига(1=применена,0=сбой;версия)</details>"
                 "<script>var T={'H':'HTTP req','h':'HTTP ok','S':'sock kill',"
                 "'N':'net','P':'peer','W':'HW band','R':'relay','T':'test',"
                 "'p':'UDP fail','B':'boot','X':'restart','C':'CAT','c':'CAT drop',"
-                "'M':'multiband','J':'JSON trunc'};"
+                "'M':'multiband','J':'JSON trunc','Y':'cfg sync'};"
                 "function poll(){fetch('/debuglog').then(function(r){"
                 "if(!r.ok)throw 'HTTP '+r.status;return r.json()})"
                 ".then(function(j){"
@@ -2160,8 +2394,9 @@
                 "</table>"
                 "<h3>Веб-страница</h3><table>"
                 "<tr><td class=g>верх</td><td>индикаторы <b>СВЯЗЬ</b>, <b>CAT</b> "
-                "и <b>2 МЕСТО</b>. Красный/оранжевый — нет связи или проблема; "
-                "синий — вторая станция на связи.</td></tr>"
+                "и имя станции-пира — <b>RUN</b> или <b>MULT</b> (роль задаётся "
+                "в настройках, пир показывается как противоположная). "
+                "Красный/оранжевый — нет связи или проблема; синий — пир на связи.</td></tr>"
                 "<tr><td class=g>показания</td><td><b>Трансивер</b>: зелёный RX — "
                 "приём, красный TX — передача и заморозка, «—» — DXLog молчит. "
                 "После потери CAT во время TX остаётся TX до подтверждения приёма. "
@@ -2172,14 +2407,17 @@
                 "диапазон, порт и группа; для ожидания/конфликта/удержания — "
                 "причина. Фактически применённая коммутация, а не желаемая.</td></tr>"
                 "<tr><td class=g>диапазоны</td><td>зелёный = реле применены, "
-                "синий = вторая станция, янтарный = запрошен и ещё не применён, "
-                "красный = конфликт, серый = свободен. Выбор только аппаратно — "
-                "контроллер 6×2 или DXLog.</td></tr>"
+                "красный со знаком ⛔ = занят другой станцией (RUN/MULT), переход "
+                "запрещён; янтарный = запрошен и ещё не применён, "
+                "красный КОНФЛИКТ = обе станции на одном диапазоне, серый = свободен. "
+                "Выбор только аппаратно — контроллер 6×2 или DXLog.</td></tr>"
                 "<tr><td class=g>антенны</td><td>карточки портов: номер P1–P4, "
-                "название, группа и состояние. Зелёная = подключена; синяя = "
-                "занята или заявлена второй станцией; красная = конфликт. "
-                "Названия меняются в <b>Настройки → НАЗВАНИЯ АНТЕНН</b>.</td></tr>"
-                "<tr><td class=g>2 место</td><td>панель второй станции: OFFLINE "
+                "бейдж MULTIBAND у портов-членов группы, название и состояние. "
+                "Зелёная = подключена; синяя = занята или заявлена другой станцией; "
+                "красная = конфликт. "
+                "Названия меняются в <b>Настройки → НАЗВАНИЯ АНТЕНН</b> и "
+                "синхронизируются между платами.</td></tr>"
+                "<tr><td class=g>RUN/MULT</td><td>панель станции-пира: OFFLINE "
                 "(последний диапазон и липкая блокировка) / на связи / заявка; "
                 "«нас не слышит» — односторонняя связь.</td></tr>"
                 "<tr><td class=g>баннеры</td><td><b>ДИАПАЗОН ЗАНЯТ ВТОРОЙ "
@@ -2188,9 +2426,10 @@
                 "<b>TX — ПЕРЕДАЧА...</b>, <b>СВЯЗЬ С DXLog ПОТЕРЯНА...</b>, "
                 "<b>НЕТ СВЯЗИ С УСТРОЙСТВОМ</b>.</td></tr>"
                 "<tr><td class=g>&#9881;</td><td><b>Настройки</b>: IP платы (после "
-                "ребута), IP пира, CAT IP (0.0.0.0 = auto-lock первого DXLog), чекбокс "
-                "«второй CPU выключен», названия антенн, обслуживание (тест реле, "
-                "мультибанд, debug log).</td></tr>"
+                "ребута), IP пира, CAT IP (0.0.0.0 = auto-lock первого DXLog), роль "
+                "станции RUN/MULT, чекбокс «пир выключен», названия антенн, "
+                "обслуживание (тест реле, мультибанд, debug log). Названия антенн и "
+                "мультибанд-группы синхронизируются между платами автоматически.</td></tr>"
                 "</table>"
                 "</body></html>"));
     }
@@ -2260,6 +2499,7 @@
         }
         strcpy(labels[b][p], t);
         saveLabel(b, p);
+        cfgTouch();                  // версия++ → пир стянет обновление
         stateVer++;
         lcdDirty = true;
         if (getParamInt(path, "back", 0) == 1) return redirect(c, "/labels");
@@ -2319,6 +2559,7 @@
         for (uint8_t i = 0; i < MB_GROUPS; i++)
           for (uint8_t j = 0; j < 4; j++)
             EEPROM.update(EE_MB + i * 4 + j, (mbMask[i] >> (8 * j)) & 0xFF);
+        cfgTouch();                  // версия++ → пир стянет обновление
         logEv('M', (int8_t)g, (int8_t)(m ? 1 : 0));
         stateVer++;
         lcdDirty = true;
@@ -2332,6 +2573,19 @@
         EEPROM.update(EE_GONE, peerGone ? 1 : 0);
         stateVer++;
         lcdDirty = true;
+        return redirect(c, "/settings");
+      }
+      if (strcmp(path, "/cfgdata") == 0) {
+        if (!rateOk(rip, RL_C_TST, RL_TEST_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+        return sendCfgData(c);
+      }
+      if (strncmp(path, "/setrole?", 9) == 0) {
+        if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+        int r = getParamInt(path, "r", -1);
+        if (r < 0 || r > 1) return sendErr(c, "400 Bad Request", "r=0 (RUN) | 1 (MULT)");
+        myRole = (uint8_t)r;
+        EEPROM.update(EE_ROLE, myRole);
+        stateVer++;
         return redirect(c, "/settings");
       }
       if (strcmp(path, "/testpeer") == 0) {
@@ -2544,11 +2798,14 @@
       int8_t showB = applied ? appliedBand : curBand;
       int8_t showP = applied ? appliedPort : curPort;
       if (showB >= 0) {
-        // « CAT» текстом — только если показанный диапазон совпадает
-        // с желаемым и пришёл из DXLog. Состояние — глифом: замок=TX,
-        // !=HW≠CAT, пауза=HLD. NOCAT показывает X вместо вышки (кол.13).
-        bool fromCat = (showB == curBand && hwBand < 0 && catBand >= 0);
-        const char* mk = fromCat ? " CAT" : "";
+        // Источник диапазона — явно в тексте: HW = сигнал от контроллера
+        // 6×2, CAT = частота DXLog, HW CAT = оба источника согласны.
+        // Расхождение — глифом «!» (управление по HW); HLD — пауза.
+        const char* mk;
+        if (hwBand >= 0)
+          mk = (catActive && catBand == hwBand) ? " HW CAT" : " HW";
+        else
+          mk = (catActive && catBand >= 0) ? " CAT" : "";
         sg = txHold ? CH_LOCK
            : catMismatch() ? CH_WARN
            : (hwBand < 0 && catBand < 0) ? CH_PAUSE : ' ';
@@ -2813,6 +3070,7 @@
       for (uint8_t k = 0; k < 4; k++) { stage(ST_HTTP); handleHttp(); }
       stage(ST_PEER);
       peerSend();
+      cfgSyncTick();                 // при расхождении конфига — стянуть с пира
       stage(ST_LCD);
       lcdDraw();
     }

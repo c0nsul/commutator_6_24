@@ -83,6 +83,9 @@ const U = vm.runInContext("U", sandbox);
 // N извлекается как [0] — имена диапазонов печатаются циклом, не литералами.
 // Подменяем реальными значениями (порядок как в BAND_NAMES прошивки).
 vm.runInContext("N.length=0;N.push('160M','80M','40M','20M','15M','10M')", sandbox);
+// PN (имя роли пира) — server-side dynamic, в extraction пустая строка.
+// Подменяем типичным значением: наша роль RUN → пир MULT.
+vm.runInContext("PN='MULT'", sandbox);
 
 // data-mb=1 на кнопке = порт заблокирован мультибандом на момент рендера
 // страницы; живой U(j) держит такие порты disabled до перезагрузки.
@@ -112,7 +115,7 @@ const base = {
 run("RX на 20M, CAT жив", base, () => {
   check("trxState = RX", els.trxState.textContent === "RX", els.trxState.textContent);
   check("bandVal = 20M", els.bandVal.textContent === "20M", els.bandVal.textContent);
-  check("bandSub от контроллера", els.bandSub.textContent === "от контроллера", els.bandSub.textContent);
+  check("bandSub HW BAND SIGNAL", els.bandSub.textContent === "HW BAND SIGNAL", els.bandSub.textContent);
   check("freq отформатирована 14.025.000", els.freqVal.textContent === "14.025.000", els.freqVal.textContent);
   check("catPill ok", els.catPill.className === "pill ok", els.catPill.className);
   check("свободные порты разблокированы", portBtns.filter(b => b.attrs["data-mb"] === "0").every(b => !b.disabled));
@@ -151,8 +154,8 @@ run("blk=2 TX-ожидание переключения", Object.assign({}, base
   check("все порты disabled", portBtns.every(b => b.disabled));
 });
 
-run("blk=3 диапазон занят второй станцией", Object.assign({}, base, { ab: -1, ap: -1, blk: 3 }), () => {
-  check("bandSub про вторую станцию", /второй станцией/.test(els.bandSub.textContent), els.bandSub.textContent);
+run("blk=3 диапазон занят MULT", Object.assign({}, base, { ab: -1, ap: -1, blk: 3 }), () => {
+  check("bandSub «занят MULT»", els.bandSub.textContent === "диапазон занят MULT", els.bandSub.textContent);
 });
 
 run("blk=4 мультибанд-захват", Object.assign({}, base, { ab: -1, ap: -1, blk: 4 }), () => {
