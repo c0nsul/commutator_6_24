@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 7.2 (31.12.2026)
+    * Версия: 7.4 (31.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -47,7 +47,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "7.2";
+    const char FW_VERSION[] = "7.4";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -130,7 +130,7 @@
 
     const uint8_t  EE_MAGIC0   = 0xC6;
     const uint8_t  EE_MAGIC1   = 0x24;
-    const uint8_t  EE_VER      = 2;
+    const uint8_t  EE_VER      = 3;   // v3: +mbMask (416..443); миграция v2→v3 в cfgLoad
     const uint16_t EE_WEBBAND  = 3;
     const uint16_t EE_LASTPORT = 4;
     const uint16_t EE_IP       = 10;
@@ -327,8 +327,9 @@
     }
 
     void cfgLoad() {
+      uint8_t ver = EEPROM.read(2);
       if (EEPROM.read(0) != EE_MAGIC0 || EEPROM.read(1) != EE_MAGIC1 ||
-          EEPROM.read(2) != EE_VER) {
+          ver < 2 || ver > EE_VER) {
         cfgDefaults();
         cfgSaveAll();
         return;
@@ -345,12 +346,23 @@
         catIP[i]  = EEPROM.read(EE_CAT + i);
       }
       if (catIP[0] == 255) catIP = IPAddress(0, 0, 0, 0);   // EEPROM не писали
-    for (uint8_t g = 0; g < MB_GROUPS; g++) {
-      uint32_t m = 0;
-      for (uint8_t i = 0; i < 4; i++)
-        m |= (uint32_t)EEPROM.read(EE_MB + g * 4 + i) << (8 * i);
-      mbMask[g] = m & 0xFFFFFFUL;        // только 24 бита портов
-    }
+      if (ver < 3) {
+        // Миграция v2→v3: mbMask в v2 не существовала — 416..443
+        // содержат 0xFF → читать их нельзя (все порты во всех группах →
+        // обе платы заблокированы: mbHeld/peerHeld = 0x7F, выбор → 409).
+        memset(mbMask, 0, sizeof(mbMask));
+        for (uint8_t g = 0; g < MB_GROUPS; g++)
+          for (uint8_t i = 0; i < 4; i++)
+            EEPROM.update(EE_MB + g * 4 + i, 0);
+        EEPROM.update(2, EE_VER);
+      } else {
+        for (uint8_t g = 0; g < MB_GROUPS; g++) {
+          uint32_t m = 0;
+          for (uint8_t i = 0; i < 4; i++)
+            m |= (uint32_t)EEPROM.read(EE_MB + g * 4 + i) << (8 * i);
+          mbMask[g] = m & 0xFFFFFFUL;    // только 24 бита портов
+        }
+      }
       for (uint8_t i = 0; i < 6; i++) mac[i] = EEPROM.read(EE_MAC + i);
       if (mac[0] != 0x02 || mac[1] != 0xDE || mac[2] != 0xAD) {   // мусор → новый MAC
         genMac();
@@ -412,16 +424,26 @@
       return holdBand;
     }
 
-    // Конфликт: аппаратная команда ведёт на диапазон, занятый пиром.
-    // Аппаратно ничего не делаем — ждём реакции оператора (веб-баннер +
-    // "BAND ERROR" на LCD, кнопки портов заблокированы).
-    // Диапазон занят пиром — в т.ч. при потере связи (липкая блокировка:
-    // молчащий пир мог продолжать работать). Снимается возвратом пира или
-    // осознанным peerGone (чекбокс в /settings — «второй CPU выключен»).
+    // Конфликт: эффективный диапазон совпал с диапазоном пира.
+    // peerPort различает «пир ДЕРЖИТ» (реле замкнуты, шлёт реальный порт)
+    // и «пир ЗАЯВЛЯЕТ» (ещё не применился, шлёт -1). Иерархия: держу >
+    // заявляю. Пир держит → уступаем всегда (если и мы применены на тот
+    // же диапазон — гонка cold boot сходится: оба снимутся, заявки
+    // разрешит tie-break). Пир заявляет, мы держим → остаёмся. Оба
+    // заявляют → младший по IP уступает — deadlock'а нет.
+    // Офлайн-пир = держит (липкая блокировка: молчащий мог продолжать
+    // работу); снимается возвратом пира или peerGone в /settings.
+    // Аппаратно при конфликте ничего не делаем — веб-баннер +
+    // "BAND ERROR" на LCD, кнопки портов заблокированы.
     bool bandConflict() {
       int8_t eb = effBand();
       if (eb < 0 || eb != peerBand) return false;
-      return !(peerGone && !peerAlive);
+      if (peerGone && !peerAlive) return false;   // оператор снял блокировку
+      if (!peerAlive) return true;                // мёртвый пир = держит
+      if (peerPort >= 0) return true;             // пир ДЕРЖИТ — уступаем
+      if (appliedBand == eb) return false;        // пир заявляет, мы держим
+      IPAddress me = myIP[0] ? myIP : FALLBACK_IP;
+      return me[3] > peerIP[3];                   // оба заявляют — младший уступает
     }
 
     // HW и DXLog CAT не согласны — диагностический флаг (управление по HW)
@@ -459,14 +481,19 @@
       return false;
     }
 
-    // Наш текущий выбор попал в группу, занятую пиром (гонка захвата):
-    // уступаем, если мы младше по IP — детерминированный победитель.
+    // Наш желаемый выбор попал в группу, занятую пиром. Мы ещё НЕ стоим
+    // на нём (applied != cur) → просто не применяемся: отбирать группу
+    // у держащего пира нельзя — два реле на одной антенне под TX.
+    // IP tie-break только при applied == cur: обе платы УЖЕ стоят в
+    // одной группе (двойной cold boot, peerHeld пришёл после применения)
+    // — младший по IP разжимает, детерминированный победитель.
     bool mbYield() {
       if (curBand < 0 || curPort < 0 || !peerHeld) return false;
       if (peerGone && !peerAlive) return false;
+      if (!mbBlocked((uint8_t)curBand, (uint8_t)curPort)) return false;
+      if (appliedBand != curBand || appliedPort != curPort) return true;
       IPAddress me = myIP[0] ? myIP : FALLBACK_IP;
-      if (me[3] <= peerIP[3]) return false;        // мы старше — держим
-      return mbBlocked((uint8_t)curBand, (uint8_t)curPort);
+      return !(me[3] <= peerIP[3]);
     }
 
     // Применяет (band, port) к реле, если изменилось
@@ -535,8 +562,9 @@
       if (txHold) return 423;                    // TX — управление заморожено
       int8_t src = effBand();                    // источник: HW или DXLog CAT
       if (band != src) return 423;               // иной диапазон сменить нельзя —
-      // занято пиром — как в bandConflict(): peerGone при офлайне снимает
-      if (band == peerBand && !(peerGone && !peerAlive)) return 409;
+      // занято пиром (держит / офлайн-липкая / чужая заявка при нашем
+      // проигрыше tie-break) — вся логика в bandConflict()
+      if (bandConflict()) return 409;
       // порт в группе, занятой пиром (мультибанд-антенна) — запрет выбора
       int8_t rp2 = (p >= 0) ? (int8_t)p : (int8_t)lastPort[band];
       if (mbBlocked((uint8_t)band, (uint8_t)rp2)) return 409;
@@ -743,7 +771,7 @@
     // ------------------------- СТРАНИЦА УПРАВЛЕНИЯ -------------------------
 
     // Общее верхнее меню для всех страниц; cur — подсветка текущего пункта.
-    enum { MN_MAIN, MN_SET, MN_TST, MN_DBG, MN_HELP };
+    enum { MN_MAIN, MN_SET, MN_MB, MN_TST, MN_DBG, MN_HELP };
     void menuItem(Print &c, uint8_t idx, uint8_t cur, const char* href,
                   const __FlashStringHelper* label) {
       c.print(F("<a href='"));
@@ -758,6 +786,7 @@
       c.print(F("<div class=menu>"));
       menuItem(c, MN_MAIN, cur, "/",         F("Главная"));
       menuItem(c, MN_SET,  cur, "/settings", F("Настройки"));
+      menuItem(c, MN_MB,   cur, "/mbcfg",    F("Мультибанд"));
       menuItem(c, MN_TST,  cur, "/relaytest",F("Тест реле"));
       menuItem(c, MN_DBG,  cur, "/debug",    F("Лог"));
       menuItem(c, MN_HELP, cur, "/help",     F("Помощь"));
@@ -906,7 +935,7 @@
           // Зелёный = реле физически включено (при конфликте ничего не включено)
           bool act = (curBand == appliedBand && appliedPort >= 0 &&
                       p == (uint8_t)appliedPort);
-          bool mbm = mbGroupOf((uint8_t)curBand, p) >= 0;   // член группы
+          int8_t mbg = mbGroupOf((uint8_t)curBand, p);      // группа или -1
           bool mbb = mbBlocked((uint8_t)curBand, p);        // занят пиром
           c.print(F("<div class=pwrap><button class='port "));
           c.print(act ? F("on") : (mbb ? F("busy") : F("off")));
@@ -925,10 +954,13 @@
           }
           snprintf(buf, sizeof(buf),
                   "</button><button class=ed onclick=\"edL(%d,%u,'%s')\">"
-                  "✎ править</button><a class=ed href='/mbcfg'>MB</a>",
+                  "✎ править</button>",
                   curBand, p, labels[curBand][p]);
           c.print(buf);
-          if (mbm) c.print(F("<div class=mbc>multiband</div>"));
+          if (mbg >= 0) {
+            snprintf(buf, sizeof(buf), "<div class=mbc>multiband G%d</div>", mbg);
+            c.print(buf);
+          }
           c.print(F("</div>"));
         }
         c.print(F("</div>"));
@@ -1110,10 +1142,12 @@
       lastPeerTx = millis();
       // Пир должен видеть ФИЗИЧЕСКОЕ состояние: при TX-заморозке шлём
       // appliedBand (диапазон, на котором реле реально стоят и излучают),
-      // а не curBand (куда хотели перейти). Нет applied → заявка curBand
-      // (конфликт-вето и гонка холодного старта работают по заявке).
+      // а не curBand (куда хотели перейти). Нет applied → ЗАЯВКА:
+      // band = curBand (конфликт-вето и гонка cold boot работают по
+      // заявке), port = -1 — так пир отличает «держу» от «заявляю»
+      // и не снимает держащего чужой заявкой.
       int8_t sb = (appliedBand >= 0) ? appliedBand : curBand;
-      int8_t sp = (appliedBand >= 0) ? appliedPort : curPort;
+      int8_t sp = (appliedBand >= 0) ? appliedPort : (int8_t)-1;
       const uint8_t p[PEER_PKT_LEN] = {PEER_MAGIC0, PEER_MAGIC1, (uint8_t)sb,
                                       (uint8_t)sp,
                                       (uint8_t)(peerAlive | (mbHeld() << 1))};
@@ -1224,7 +1258,14 @@
                 "font-size:14px;background:#666;color:#fff;margin:4px}"
                 "label{font-size:12px;color:#999}"
                 ".note{color:#aa8;font-size:13px;text-align:center}a{color:#8af}"
-                "</style></head><body><h3>МУЛЬТИБАНД-ГРУППЫ</h3>"
+                ".menu{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;"
+                "margin-bottom:12px;border-bottom:1px solid #444;padding-bottom:8px}"
+                ".menu a{color:#8af;text-decoration:none;font-size:15px;"
+                "padding:5px 10px;border-radius:7px}"
+                ".menu a.cur{background:#3a5;color:#fff}"
+                "</style></head><body>"));
+      sendMenu(c, MN_MB);
+      c.print(F("<h3>МУЛЬТИБАНД-ГРУППЫ</h3>"
                 "<div class=note>Группа = порты одной антенны на тройнике "
                 "(по одному на диапазон). Пока антенна занята — её порты "
                 "блокируются у второй станции. Отметьте НАШИ порты-члены.<br>"

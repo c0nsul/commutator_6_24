@@ -1,3 +1,28 @@
+# TASKS: mega_web v7.4 — deadlock bandConflict (31.12.2026)
+
+- [x] `peerSend`: `sp = -1` при `applied < 0` (заявка vs удержание)
+- [x] `bandConflict`: держит>заявляет, tie-break по IP при обеих
+  заявках, офлайн-пир = «держит»
+- [x] `/set` → `bandConflict()` вместо дублированной проверки
+- [x] Версия 7.4, MANUAL (протокол + секция конфликта), AGENTS.md
+- [x] avr-g++ -fsyntax-only
+
+---
+
+# TASKS: mega_web v7.3 — фиксы ревью v7.2 (31.12.2026)
+
+- [x] `EE_VER = 3`; cfgLoad: `ver < 2 || ver > 3` → defaults; `ver == 2`
+  → грузить всё, `mbMask = 0` + нули в EEPROM 416..443 + `ver → 3`
+- [x] `mbYield()`: `mbBlocked` первым; `applied != cur` → yield;
+  IP tie-break только при `applied == cur`
+- [x] `MN_MBCFG` в enum + `menuItem` («Мультибанд») + `sendMenu` в /mbcfg
+- [x] Главная: убрать `<a class=ed href='/mbcfg'>MB</a>` из цикла портов;
+  `multiband` → `multiband G<n>` через `mbGroupOf`
+- [x] Версия 7.3 (FW_VERSION + шапка), AGENTS.md, MANUAL.md
+- [x] avr-g++ -fsyntax-only по рецепту AGENTS.md
+
+---
+
 # TASKS: mega_web v5.5 — DXLog CAT (30.12.2026)
 
 - [ ] UDP :12060, парсинг `<Freq>` → диапазон, таймаут 5с
