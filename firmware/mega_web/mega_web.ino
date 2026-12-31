@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 7.4 (31.12.2026)
+    * Версия: 7.5 (31.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -47,7 +47,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "7.4";
+    const char FW_VERSION[] = "7.5";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -155,8 +155,10 @@
     // .noinit — переживает тёплый рестарт (WDT/jmp 0); сбрасывается только
     // выключением питания (инициализируется в setup при coldBoot).
     int8_t    holdBand __attribute__((section(".noinit")));
-    int8_t    appliedBand = -2;      // что реально включено в реле
-    int8_t    appliedPort = -1;
+    // что реально включено в реле; .noinit — по нему тёплый рестарт
+    // восстанавливает реле (задаётся в setup)
+    int8_t    appliedBand __attribute__((section(".noinit")));
+    int8_t    appliedPort __attribute__((section(".noinit")));
     int8_t    peerBand = -1;         // ЛИПКИЙ: последний известный диапазон пира —
                                     // при потере связи остаётся занятым до
                                     // возврата пира или флага peerGone
@@ -220,7 +222,8 @@
     struct BlackBox { uint16_t magic; uint16_t resets; uint8_t stage; uint8_t hang;
                       uint8_t netr; };             // сбросы W5100 (netReset)
     BlackBox bb __attribute__((section(".noinit")));
-    const uint16_t BB_MAGIC = 0x5AC3;
+    // менять при смене состава .noinit: после прошивки RAM может уцелеть
+    const uint16_t BB_MAGIC = 0x5AC4;
 
     // Кольцевой лог событий в .noinit: переживает jmp 0 — видно не только
     // смерть, но и события, которые ей предшествовали (страница /debug).
@@ -432,16 +435,16 @@
     // разрешит tie-break). Пир заявляет, мы держим → остаёмся. Оба
     // заявляют → младший по IP уступает — deadlock'а нет.
     // Офлайн-пир = держит (липкая блокировка: молчащий мог продолжать
-    // работу); снимается возвратом пира или peerGone в /settings.
+    // работу); снимается возвратом пира или peerGone в /settings. Но если
+    // мы держим, а он только заявлял, его пропажа нас не снимает.
     // Аппаратно при конфликте ничего не делаем — веб-баннер +
     // "BAND ERROR" на LCD, кнопки портов заблокированы.
     bool bandConflict() {
       int8_t eb = effBand();
       if (eb < 0 || eb != peerBand) return false;
       if (peerGone && !peerAlive) return false;   // оператор снял блокировку
-      if (!peerAlive) return true;                // мёртвый пир = держит
-      if (peerPort >= 0) return true;             // пир ДЕРЖИТ — уступаем
-      if (appliedBand == eb) return false;        // пир заявляет, мы держим
+      if (peerPort < 0 && appliedBand == eb) return false;  // пир заявлял, мы держим
+      if (!peerAlive || peerPort >= 0) return true;         // держит или молчит
       IPAddress me = myIP[0] ? myIP : FALLBACK_IP;
       return me[3] > peerIP[3];                   // оба заявляют — младший уступает
     }
@@ -917,7 +920,7 @@
       for (uint8_t ui = 0; ui < BAND_COUNT; ui++) {
         uint8_t b = BAND_UI_ORDER[ui];
         c.print(F("<div class='sq "));
-        c.print(txHold ? F("dis") : b == peerBand ? F("busy")
+        c.print(txHold ? F("dis") : (b == peerBand && b != appliedBand) ? F("busy")
                         : (b == curBand ? F("on") : F("off")));
         c.print(F("'>"));
         c.print(BAND_NAMES[b]);
@@ -2013,10 +2016,14 @@
       hwCandidate = hwBand;                  // шум скорректирует pollInputs за ~30 мс)
       // Холодный старт — реле НЕ зажигаем сразу: ждём пакет пира ≤2с,
       // иначе обе платы успевают включить один диапазон до первого UDP.
-      // Тёплый рестарт (jmp 0) — keepPin держит реле: по hwBand, а если его
-      // нет — по holdBand из .noinit (липкая коммутация пережила рестарт).
-      int8_t kb = coldBoot ? (int8_t)-1 : (hwBand >= 0 ? hwBand : holdBand);
-      uint8_t keepPin = (kb >= 0) ? relayPin(kb, lastPort[kb]) : 0;
+      // Тёплый рестарт (jmp 0) — keepPin держит только то реле, что реально
+      // было включено (applied* из .noinit). По желаемому диапазону нельзя:
+      // уступившая плата замкнула бы реле на занятом пиром диапазоне.
+      bool keep = !coldBoot && appliedBand >= 0 && appliedBand < BAND_COUNT &&
+                  appliedPort >= 0 && appliedPort < PORT_COUNT;
+      int8_t kb = keep ? appliedBand : (int8_t)-1;
+      int8_t kp = keep ? appliedPort : (int8_t)-1;
+      uint8_t keepPin = keep ? relayPin(kb, kp) : 0;
       for (uint8_t p = RELAY_FIRST; p <= RELAY_LAST; p++) {
         // keepPin: digitalWrite(LOW) до OUTPUT — реле включается сразу при
         // установке OUTPUT (микросекунды). Это ПЛАНИРУЕМОЕ включение, не щелчок.
@@ -2026,15 +2033,15 @@
       for (uint8_t i = 0; i < BANK_COUNT; i++) {
         // BANK — HIGH-активные выходные реле диапазона: при тёплом рестарте
         // держим активный, остальные LOW (off). Холодный старт — все off.
-        bool on = ((int8_t)i == kb);        // kb=-1 при холодном → все off
+        bool on = ((int8_t)i == kb);        // kb=-1 → все off
         digitalWrite(BANK_MAP[i], on ? HIGH : LOW);
         pinMode(BANK_MAP[i], OUTPUT);
       }
       // applied* = реальное состояние пинов: при тёплом рестарте keepPin
-      // уже держит реле → syncRelays не дёргает; при холодном всё выкл →
+      // уже держит реле → syncRelays не дёргает; иначе всё выкл →
       // -1, чтобы после окна ожидания пира реле реально включилось.
-      appliedBand = kb;   // -1 → после окна ожидания пира реле включится заново
-      appliedPort = (kb >= 0) ? (int8_t)lastPort[kb] : (int8_t)-1;
+      appliedBand = kb;
+      appliedPort = kp;
 
       Serial.begin(115200);
       Serial.print(F("mega_web v"));

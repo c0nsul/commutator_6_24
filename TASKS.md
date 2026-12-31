@@ -1,3 +1,16 @@
+# TASKS: mega_web v7.5 — держатель не теряет диапазон (31.12.2026)
+
+- [x] `bandConflict`: `peerPort < 0 && appliedBand == eb` → false до
+  проверки `!peerAlive`
+- [x] `.noinit` фактические applied band/port; `keepPin` и BANK из них;
+  `BB_MAGIC` 0x5AC4
+- [x] Квадрат своего диапазона не `busy`
+- [x] Версия 7.5, MANUAL, AGENTS.md, avr-g++ -fsyntax-only
+- [ ] Проверка на двух платах: ребут уступившей при передаче держащей;
+  выключить заявившую плату (держащая не должна щёлкнуть)
+
+---
+
 # TASKS: mega_web v7.4 — deadlock bandConflict (31.12.2026)
 
 - [x] `peerSend`: `sp = -1` при `applied < 0` (заявка vs удержание)
