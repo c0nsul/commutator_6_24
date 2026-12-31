@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 8.0 (31.12.2026)
+    * Версия: 8.1 (31.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -19,6 +19,8 @@
     *      каждые 2 с); 5 с без пакетов → OFFLINE; занятый диапазон на странице —
     *      красный, выбор запрещён (409). Пакет 6 байт (v8.0): p[5] — заявки
     *      мультибанд-групп. С v7.x и старше НЕ совместимо — прошивать обе.
+    *      v8.1: полный IPv4 tie-break, break-before-make реле, авто-lock
+    *      источника CAT, потоковый разбор RadioInfo и TX-защёлка в .noinit.
     *   4. API: /api/band, /api/state — антифлуд по IP (429).
     *   5. /settings — смена нашего IP (EEPROM+reboot), IP пира (сразу),
     *      тест связи с пиром, Reboot (jmp 0), обслуживание (тест реле,
@@ -46,12 +48,12 @@
     #include <Wire.h>
     #include <SPI.h>
     #include <Ethernet.h>
-    #include <utility/w5100.h>    // W5100Class::socketStatus / SnSR::execCmdSn — санитар сокетов
+    #include <utility/w5100.h>    // SnSR-статусы / execCmdSn — санитар сокетов
     #include <LiquidCrystal_I2C.h>
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "8.0";
+    const char FW_VERSION[] = "8.1";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -143,7 +145,7 @@
     // ------------------------- EEPROM -------------------------
     // 0-1 magic 0xC6,0x24 | 2 ver | 3 webBand | 4-9 lastPort[6] |
     // 10-13 наш IP | 14-17 IP пира | 18-23 MAC | 24..407 labels[6][4][16]
-    // 408 peerGone (оператор: пир физически выключен → липкую блокировку снять)
+    // 408 peerGone | 412-415 catIP | 416-443 mbMask[7] по 4 байта little-endian
 
     const uint8_t  EE_MAGIC0   = 0xC6;
     const uint8_t  EE_MAGIC1   = 0x24;
@@ -156,7 +158,7 @@
     const uint16_t EE_LABELS   = 24;
     const uint16_t EE_GONE     = 408;   // = EE_LABELS + BAND*PORT*LABEL_LEN
     const uint16_t EE_CAT      = 412;   // catIP: источник DXLog (4 байта)
-  const uint16_t EE_MB       = 416;   // mbMask[7] по 4 байта → 416..443
+    const uint16_t EE_MB       = 416;   // mbMask[7] по 4 байта → 416..443
     const uint8_t  LABEL_LEN   = 16;   // 15 символов + '\0'
 
     // ------------------------- СОСТОЯНИЕ -------------------------
@@ -187,6 +189,7 @@
     char      labels[BAND_COUNT][PORT_COUNT][LABEL_LEN];
     void sanitizeLabel(char* t);   // для cfgLoad до определения ниже
     IPAddress myIP, peerIP;
+    IPAddress effectiveIP() { return myIP[0] ? myIP : FALLBACK_IP; }
     byte      mac[6];
     bool      peerHearsUs = false;   // пир получает наши пакеты
     bool      peerTxNow   = false;   // наше состояние сменилось — слать сразу
@@ -201,13 +204,28 @@
     int8_t        catBand    = -1;
     bool          catActive  = false;
     bool          txHold __attribute__((section(".noinit")));  // TX-защёлка:
-    unsigned long lastCatRx  = 0;       // реле держат текущее состояние до RX
-                                        // (потеря CAT после TX его не снимает)
+                                        // потеря CAT после TX её не снимает
+    uint8_t       txCatIP[4] __attribute__((section(".noinit"))); // IP источника TX
+    unsigned long lastCatRx  = 0;
     uint8_t       catDrops   = 0;       // пакеты не с catIP (диагностика)
     IPAddress     catIP;                // фильтр источника; 0.0.0.0 = авто-lock
     IPAddress     catLastFrom;          // откуда пришёл последний пакет
     IPAddress     catLockIP;            // авто-источник при catIP=0.0.0.0
     bool          catSockDead = false;  // janitor: CAT-сокет переоткрывался
+
+    bool txCatKnown() { return txCatIP[0] != 0; }
+
+    IPAddress txCatAddress() {
+      return IPAddress(txCatIP[0], txCatIP[1], txCatIP[2], txCatIP[3]);
+    }
+
+    void txCatRemember(IPAddress from) {
+      for (uint8_t i = 0; i < 4; i++) txCatIP[i] = from[i];
+    }
+
+    void txCatForget() {
+      memset(txCatIP, 0, sizeof(txCatIP));
+    }
     // Мультибанд: наши маски портов-участников и группы, занятые пиром
     uint32_t      mbMask[MB_GROUPS];
     uint8_t       peerHeld = 0;         // sticky, как peerBand
@@ -244,7 +262,7 @@
                       uint8_t netr; };             // сбросы W5100 (netReset)
     BlackBox bb __attribute__((section(".noinit")));
     // менять при смене состава .noinit: после прошивки RAM может уцелеть
-    const uint16_t BB_MAGIC = 0x5AC5;
+    const uint16_t BB_MAGIC = 0x5AC6;
 
     // Кольцевой лог событий в .noinit: переживает jmp 0 — видно не только
     // смерть, но и события, которые ей предшествовали (страница /debug).
@@ -344,8 +362,8 @@
       for (uint8_t i = 0; i < BAND_COUNT; i++) lastPort[i] = 0;
       myIP   = IPAddress(0, 0, 0, 0);      // 0.0.0.0 → fallback 192.168.0.10
       peerIP = FALLBACK_PEER;
-      catIP  = IPAddress(0, 0, 0, 0);      // 0.0.0.0 → CAT принимаем с любого
-    memset(mbMask, 0, sizeof(mbMask));   // мультибанд-групп нет
+      catIP  = IPAddress(0, 0, 0, 0);      // 0.0.0.0 → auto-lock первого CAT
+      memset(mbMask, 0, sizeof(mbMask));   // мультибанд-групп нет
       genMac();
       memset(labels, 0, sizeof(labels));
       peerGone = false;
@@ -461,8 +479,7 @@
     // Младший IPv4 выигрывает симметричный конфликт, больший уступает.
     // Равенство — ошибка конфигурации: консервативно уступаем, а не щёлкаем реле.
     bool weYieldToPeer() {
-      IPAddress me = myIP[0] ? myIP : FALLBACK_IP;
-      return ipKey(me) >= ipKey(peerIP);
+      return ipKey(effectiveIP()) >= ipKey(peerIP);
     }
 
     // Конфликт: эффективный диапазон совпал с диапазоном пира.
@@ -561,8 +578,12 @@
       bool weHold = (appliedBand == curBand && appliedPort == curPort);
       bool weHoldGroup = (mbHeld() & bit) != 0;
       if (activePeerHeld() & bit) {
-        if (weHold) return weYieldToPeer();           // обе держим — больший уступает
-        return true;                                  // пир держит, мы нет
+        // Консервативно: если пир физически держит группу, не разрешаем
+        // перепрыгивать на другой порт той же антенны даже когда мы уже
+        // держим соседний член группы. Tie-break — только для удержания
+        // текущего exact-port состояния при аварийном двойном захвате.
+        if (weHold) return weYieldToPeer();           // обе держим exact — больший уступает
+        return true;                                  // пир держит, мы нет/меняем порт
       }
       if (activePeerClaim() & bit) {
         if (weHoldGroup) return false;                // мы держим — заявка не снимает
@@ -616,13 +637,12 @@
       // никто и ничто не щёлкает антенными реле под излучением.
       if (txHold && (rb != appliedBand || rp != appliedPort)) return;
       if (rb == appliedBand && rp == appliedPort) return;
-      bool wasApplied = (appliedBand >= 0);
       allRelaysOff();
       if (rb >= 0) {
-        if (wasApplied) {              // механическое реле отпускает не instant
-          wdt_reset();
-          delay(RELAY_BREAK_MS);
-        }
+        // Пауза нужна всегда: при appliedBand=-2 (выход из ручного теста)
+        // физическое состояние реле неизвестно, хотя appliedPort уже «отпущен».
+        wdt_reset();
+        delay(RELAY_BREAK_MS);
         digitalWrite(relayPin(rb, rp), LOW);
       }
       driveBandOut(rb);                          // внешний сигнал диапазона
@@ -776,18 +796,30 @@
       c.println();
     }
 
+    // snprintf безопасно обрезает, но молча. Логируем первый случай —
+    // усечённый JSON хуже отсутствующего поля, потому что ломает весь опрос.
+    void noteJsonTrunc(uint8_t id) {
+      static uint8_t seen = 0;
+      uint8_t bit = (uint8_t)(1 << id);
+      if (!(seen & bit)) {
+        seen |= bit;
+        logEv('J', (int8_t)id, 1);
+      }
+    }
+
     void buildState(char* b, uint16_t n) {
       // Сырые статусы аппаратных сокетов (SnSR hex) — видно зомби вживую
       char sk[2 * MAX_SOCK_NUM + 1] = {0};
       for (uint8_t i = 0; i < sockCount(); i++)
         snprintf(sk + 2 * i, 3, "%02x", EthernetClient(i).status());
-      snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"pa\":%d,\"hears\":%d,\"hw\":%d,\"hs\":%d,\"sk\":\"%s\",\"up\":%lu,\"rst\":%u,\"hang\":\"%s\",\"netr\":%u,\"ver\":%u,\"fw\":\"%s\",\"ca\":%d,\"cb\":%d,\"cf\":%lu,\"cd\":%u,\"txh\":%d,\"ms\":%d,\"ab\":%d,\"ap\":%d,\"blk\":%u}",
+      int wr = snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"pa\":%d,\"hears\":%d,\"hw\":%d,\"hs\":%d,\"sk\":\"%s\",\"up\":%lu,\"rst\":%u,\"hang\":\"%s\",\"netr\":%u,\"ver\":%u,\"fw\":\"%s\",\"ca\":%d,\"cb\":%d,\"cf\":%lu,\"cd\":%u,\"txh\":%d,\"ms\":%d,\"ab\":%d,\"ap\":%d,\"blk\":%u}",
               curBand, curPort, peerBand, peerPort, peerAlive ? 1 : 0, peerHearsUs ? 1 : 0,
               hwBand >= 0 ? 1 : 0, Ethernet.hardwareStatus(), sk, millis() / 1000,
               bb.resets, hangName(), bb.netr, stateVer, FW_VERSION,
               catActive ? 1 : 0, catBand, (unsigned long)catFreqHz,
               catDrops, txHold ? 1 : 0, catMismatch() ? 1 : 0,
               appliedBand, appliedPort, blockReason());
+      if (wr < 0 || wr >= (int)n) noteJsonTrunc(0);
     }
 
     // ------------------------- ПАРСИНГ ЗАПРОСА -------------------------
@@ -839,6 +871,11 @@
       return true;
     }
 
+    bool isHexAscii(char c) {
+      return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+             (c >= 'A' && c <= 'F');
+    }
+
     uint8_t hexVal(char c) {
       if (c >= '0' && c <= '9') return c - '0';
       if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -855,7 +892,7 @@
       p += strlen(pat);
       uint8_t i = 0;
       while (*p && *p != '&' && *p != ' ' && i < n - 1) {
-        if (*p == '%' && isxdigit(p[1]) && isxdigit(p[2])) {
+        if (*p == '%' && isHexAscii(p[1]) && isHexAscii(p[2])) {
           out[i++] = (char)(hexVal(p[1]) * 16 + hexVal(p[2]));
           p += 3;
         } else if (*p == '+') {
@@ -1417,6 +1454,8 @@
       snprintf(buf, sizeof(buf), "<div>Текущий IP: <b>%u.%u.%u.%u</b> | v%s</div>",
               lip[0], lip[1], lip[2], lip[3], FW_VERSION);
       c.print(buf);
+      if (effectiveIP() == peerIP)
+        c.print(F("<div style='color:#f66;font-weight:700'>ВНИМАНИЕ: наш IP совпадает с IP пира — конфликты не арбитруются!</div>"));
 
       c.print(F("<form action='/setip'>Наш IP: "));
       ipInputs(c, "a", myIP);
@@ -1428,10 +1467,10 @@
                 "<form action='/setcat'>CAT IP (DXLog): "));
       ipInputs(c, "a", catIP);
       c.print(F(" <button>Сохранить</button></form>"
-                "<div class=note>0.0.0.0 = принимать DXLog от любого адреса</div>"
+                "<div class=note>0.0.0.0 = auto-lock первого DXLog; для двух ПК лучше задать CAT IP явно</div>"
                 "<form action='/setgone'><label>"
                 "<input type=checkbox name=on value=1"));
-      c.print(peerGone ? " checked" : "");
+      if (peerGone) c.print(F(" checked"));
       c.print(F("> второй CPU выключен физически (снять блокировку диапазона)"
                 "</label> <button>Сохранить</button></form>"
                 "<button onclick=\"testP()\">Тест связи с пиром</button>"
@@ -1680,10 +1719,19 @@
           accept = (from == catIP);        // явно настроенный фильтр
         } else {
           if (!catLockIP[0]) {
-            catLockIP = from;              // первый валидный RadioInfo
-            logEv('C', 8, (int8_t)from[3]);
+            if (txHold) {
+              // Тёплый рестарт/перерыв CAT во время TX: первому попавшемуся
+              // источнику не доверяем — он мог бы чужим False снять защёлку.
+              if (txCatKnown() && from == txCatAddress()) {
+                catLockIP = from;
+                logEv('C', 7, 1);
+              }
+            } else {
+              catLockIP = from;            // первый валидный RadioInfo
+              logEv('C', 7, 1);            // auto-lock источника CAT
+            }
           }
-          accept = (from == catLockIP);
+          accept = (catLockIP[0] && from == catLockIP);
         }
         if (!accept) {
           noteForeignCat(from);
@@ -1705,6 +1753,8 @@
           }
         }
         if (haveTx && tx != txHold) {
+          if (tx) txCatRemember(from);     // только этот источник снимет TX
+          else    txCatForget();
           txHold = tx;
           logEv('C', 9, tx ? 1 : 0);
           lcdDirty = true;        // без stateVer: веб берёт txh из опроса
@@ -1716,7 +1766,7 @@
       catReceive();
       if (catActive && millis() - lastCatRx > CAT_TIMEOUT) {
         catActive = false; catBand = -1; catFreqHz = 0;
-        catLockIP = IPAddress(0, 0, 0, 0); // после потери можно пере lock'нуться
+        if (!txHold) catLockIP = IPAddress(0, 0, 0, 0); // вне TX можно пере lock'нуться
         logEv('C', 0, 0);
         stateVer++; lcdDirty = true;
       }
@@ -1889,11 +1939,11 @@
                 "for(var i=0;i<32;i++)pt(i,(q>>i)&1);ctl(tm)}})"
                 ".catch(function(){m.textContent='ERR — сервер молчит'})}"
                 "function tgl(i){if(!tm)return;"
-                "fetch('/trel?i='+i).then(function(r){return r.json()})"
+                "fetch('/trel?i='+i).then(function(r){if(r.status==429)throw 'rate';return r.json()})"
                 ".then(function(j){if(j.ok)pt(i,j.on);"
                 "else if(j.err=='tx')m.textContent='TX — переключение заморожено до RX';"
                 "else m.textContent='не в тесте'})"
-                ".catch(function(){m.textContent='ERR — сервер молчит'})}"
+                ".catch(function(e){m.textContent=e=='rate'?'слишком часто — подождите':'ERR — сервер молчит'})}"
                 "function off24(){if(!tm)return;fetch('/trelall')"
                 ".then(function(r){return r.json()})"
                 ".then(function(j){if(j.ok)st();"
@@ -1931,10 +1981,11 @@
     void doubleState(Print &c) {
       char ub[300], out[380];
       buildState(ub, sizeof(ub));
-      snprintf(out, sizeof(out),
+      int wr = snprintf(out, sizeof(out),
               "{\"us\":%s,\"peer\":{\"band\":%d,\"port\":%d,\"ok\":%s}}",
               ub, peerBand, peerPort,
               peerAlive ? "true" : "false");
+      if (wr < 0 || wr >= (int)sizeof(out)) noteJsonTrunc(1);
       sendJson(c, "200 OK", out);
     }
 
@@ -1964,7 +2015,7 @@
                 "S=сокет убит(индекс,статус hex) N=сеть(0=netReset,1=begin,2=CAT-sock) "
                 "P=пир(диапазон,1=жив/0=lost) W=HW-диапазон R=реле(band,port) "
                 "T=тест p=UDP-отправка не удалась B=boot(1=холод) X=рестарт(этап) "
-                "C=CAT(band/8=ручное снятие TX/9=TX,1=жив/0=lost) c=чужой UDP(октет IP) "
+                "J=JSON усечён C=CAT(band/7=auto-lock/8=снятие TX/9=TX,1=жив/0=lost) c=чужой UDP(октет IP) "
                 "M=мультибанд(группа,1=есть/0=удалена)</div>"
                 "<script>var T={'H':'HTTP req','h':'HTTP ok','S':'sock kill',"
                 "'N':'net','P':'peer','W':'HW band','R':'relay','T':'test',"
@@ -1975,7 +2026,7 @@
                 ".then(function(j){"
                 "document.getElementById('alive').innerHTML='up:'+j.up+'s rst:'+j.rst"
                 "+' netr:'+j.netr+' sk:'+j.sk+' pa:'+j.pa"
-                "+' miss:'+j.miss+' tx:'+j.tx+'s rx:'+j.rx+'s"
+                "+' miss:'+j.miss+' tx:'+j.tx+'s rx:'+j.rx+'s'"
                 "+' cf:'+j.cf+' txh:'+j.txh+' cip:'+j.cip+' cd:'+j.cd;"
                 "var h='';for(var i=j.ev.length-1;i>=0;i--){var e=j.ev[i];"
                 "h+='<tr><td>#'+e[0]+'</td><td>'+e[1]+'s</td><td>'+e[2]+'</td><td>'+"
@@ -2070,8 +2121,8 @@
                 "<b>CAT</b> — диапазон выбран по частоте DXLog (HW-сигнала "
                 "нет).</td></tr>"
                 "<tr><td class=g>NOBAND</td><td><b>NOBAND NOCAT</b> — ни диапазона, "
-                "ни CAT. <b>NO BAND v7.x</b> — CAT жив, но частота вне "
-                "диапазонов.</td></tr>"
+                "ни CAT. <b>NO BAND vX.Y</b> — CAT жив, но частота вне "
+                "диапазонов (X.Y — версия прошивки).</td></tr>"
                 "<tr><td class=g>строка 2</td><td><b>PORT n</b> или лейбл порта + "
                 "частота DXLog; <b>IP</b> — когда диапазона нет; "
                 "<b>BAND ERROR</b> — диапазон занят второй станцией "
@@ -2107,7 +2158,7 @@
                 "<b>TX — ПЕРЕДАЧА...</b>, <b>СВЯЗЬ С DXLog ПОТЕРЯНА...</b>, "
                 "<b>НЕТ СВЯЗИ С УСТРОЙСТВОМ</b>.</td></tr>"
                 "<tr><td class=g>&#9881;</td><td><b>Настройки</b>: IP платы (после "
-                "ребута), IP пира, CAT IP (0.0.0.0 = любой источник), чекбокс "
+                "ребута), IP пира, CAT IP (0.0.0.0 = auto-lock первого DXLog), чекбокс "
                 "«второй CPU выключен», названия антенн, обслуживание (тест реле, "
                 "мультибанд, debug log).</td></tr>"
                 "</table>"
@@ -2170,7 +2221,13 @@
           return sendJson(c, "400 Bad Request", "{\"ok\":false}");
         char t[LABEL_LEN];
         getParamStr(path, "t", t, sizeof(t));
+        bool hadInput = (t[0] != 0);
         sanitizeLabel(t);
+        if (hadInput && !t[0]) {         // например кириллица: maxlength её пропускает
+          if (getParamInt(path, "back", 0) == 1)
+            return sendErr(c, "400 Bad Request", "Название не содержит допустимых символов");
+          return sendJson(c, "400 Bad Request", "{\"ok\":false,\"err\":\"charset\"}");
+        }
         strcpy(labels[b][p], t);
         saveLabel(b, p);
         stateVer++;
@@ -2196,8 +2253,7 @@
         IPAddress nip;
         if (!parseQuad(path, nip) || nip[0] == 0)
           return sendErr(c, "400 Bad Request", "Некорректный IP");
-        IPAddress eff = myIP[0] ? myIP : FALLBACK_IP;
-        if (nip == eff) return sendErr(c, "400 Bad Request", "Пир = мы сами?");
+        if (nip == effectiveIP()) return sendErr(c, "400 Bad Request", "Пир = мы сами?");
         peerIP = nip;
         saveNet();
         peerForget();
@@ -2208,7 +2264,9 @@
         IPAddress nip;
         if (!parseQuad(path, nip))
           return sendErr(c, "400 Bad Request", "Некорректный IP");
-        catIP = nip;                         // 0.0.0.0 разрешён = любой источник
+        catIP = nip;                         // 0.0.0.0 = авто-lock первого источника
+        catLockIP = (txHold && txCatKnown()) ? txCatAddress()
+                                             : IPAddress(0, 0, 0, 0);
         saveNet();
         return redirect(c, "/settings");
       }
@@ -2270,6 +2328,8 @@
         if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
         if (!txHold || catActive) return sendJson(c, "409 Conflict", "{\"ok\":false}");
         txHold = false;
+        txCatForget();                     // оператор осознанно подтвердил RX/безопасность
+        catLockIP = IPAddress(0, 0, 0, 0); // следующий CAT можно lock'нуть заново
         logEv('C', 8, 0);
         lcdDirty = true;
         return sendJson(c, "200 OK", "{\"ok\":true}");
@@ -2554,6 +2614,7 @@
         bb.netr = 0;
         holdBand = -1;                 // .noinit при холодном старте — мусор
         txHold = false;
+        txCatForget();
       } else {
         if (holdBand < -1 || holdBand >= BAND_COUNT) holdBand = -1;
         if (evHead >= EV_N) {            // частично уцелевшая RAM — не индекс
@@ -2562,6 +2623,8 @@
           evSeq = 0;
         }
         txHold = (txHold != 0);          // нормализация мусора в bool
+        if (!txHold) txCatForget();
+        else if (txCatKnown()) catLockIP = txCatAddress();
       }
       bb.stage = ST_SETUP;
       if (coldBoot) {                      // лог с прошлого включения не нужен
