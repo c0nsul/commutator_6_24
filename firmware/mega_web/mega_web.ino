@@ -84,6 +84,7 @@
     }
     const uint8_t  RELAY_FIRST = 22;       // D22 = 160м порт A
     const uint8_t  RELAY_LAST  = 45;       // D45 = 10м порт D
+    const uint8_t  RELAY_BREAK_MS = 15;    // break-before-make механических реле
 
     const uint8_t  LCD_ADDR   = 0x27;
     const uint8_t  ETH_CS_PIN = 10;
@@ -184,6 +185,7 @@
     uint32_t  bootGraceUntil = 0;      // холодный старт: до пакета пира или +2с
     uint8_t   lastPort[BAND_COUNT];
     char      labels[BAND_COUNT][PORT_COUNT][LABEL_LEN];
+    void sanitizeLabel(char* t);   // для cfgLoad до определения ниже
     IPAddress myIP, peerIP;
     byte      mac[6];
     bool      peerHearsUs = false;   // пир получает наши пакеты
@@ -198,12 +200,13 @@
     uint32_t      catFreqHz  = 0;
     int8_t        catBand    = -1;
     bool          catActive  = false;
-    bool          txHold     = false;   // TX: управление коммутацией запрещено,
+    bool          txHold __attribute__((section(".noinit")));  // TX-защёлка:
     unsigned long lastCatRx  = 0;       // реле держат текущее состояние до RX
                                         // (потеря CAT после TX его не снимает)
     uint8_t       catDrops   = 0;       // пакеты не с catIP (диагностика)
-    IPAddress     catIP;                // фильтр источника; 0.0.0.0 = любой
+    IPAddress     catIP;                // фильтр источника; 0.0.0.0 = авто-lock
     IPAddress     catLastFrom;          // откуда пришёл последний пакет
+    IPAddress     catLockIP;            // авто-источник при catIP=0.0.0.0
     bool          catSockDead = false;  // janitor: CAT-сокет переоткрывался
     // Мультибанд: наши маски портов-участников и группы, занятые пиром
     uint32_t      mbMask[MB_GROUPS];
@@ -241,7 +244,7 @@
                       uint8_t netr; };             // сбросы W5100 (netReset)
     BlackBox bb __attribute__((section(".noinit")));
     // менять при смене состава .noinit: после прошивки RAM может уцелеть
-    const uint16_t BB_MAGIC = 0x5AC4;
+    const uint16_t BB_MAGIC = 0x5AC5;
 
     // Кольцевой лог событий в .noinit: переживает jmp 0 — видно не только
     // смерть, но и события, которые ей предшествовали (страница /debug).
@@ -253,6 +256,7 @@
                                                         // millis сбрасывается
                                                         // при jmp 0, seq — нет
     void logEv(char tag, int8_t a, int8_t b) {
+      evHead = evHead % EV_N;          // .noinit после просадки — не индекс
       evLog[evHead].t = millis() / 1000;
       evLog[evHead].seq = ++evSeq;
       evLog[evHead].tag = tag; evLog[evHead].a = a; evLog[evHead].b = b;
@@ -395,6 +399,7 @@
           for (uint8_t i = 0; i < LABEL_LEN; i++)
             labels[b][p][i] = EEPROM.read(EE_LABELS + (b * PORT_COUNT + p) * LABEL_LEN + i);
           labels[b][p][LABEL_LEN - 1] = 0;
+          sanitizeLabel(labels[b][p]);       // мусор EEPROM не уходит в HTML
         }
     }
 
@@ -438,11 +443,26 @@
     // сохраняется — отпускать антенные реле посреди работы опаснее,
     // чем держать последний диапазон. Живёт в .noinit: переживает тёплый
     // рестарт, сбрасывается только выключением питания.
-    // int8_t effBand() { return (hwBand >= 0) ? hwBand : webBand; }
-    int8_t effBand() {
+    void noteBandSource() {             // вызывается из pollInputs, не геттером
       int8_t b = (hwBand >= 0) ? hwBand : catBand;
-      if (b >= 0) { holdBand = b; return b; }
-      return holdBand;
+      if (b >= 0) holdBand = b;
+    }
+
+    int8_t effBand() {                  // чистый геттер: не меняет holdBand
+      int8_t b = (hwBand >= 0) ? hwBand : catBand;
+      return (b >= 0) ? b : holdBand;
+    }
+
+    uint32_t ipKey(const IPAddress &ip) {
+      return ((uint32_t)ip[0] << 24) | ((uint32_t)ip[1] << 16) |
+             ((uint32_t)ip[2] << 8) | (uint32_t)ip[3];
+    }
+
+    // Младший IPv4 выигрывает симметричный конфликт, больший уступает.
+    // Равенство — ошибка конфигурации: консервативно уступаем, а не щёлкаем реле.
+    bool weYieldToPeer() {
+      IPAddress me = myIP[0] ? myIP : FALLBACK_IP;
+      return ipKey(me) >= ipKey(peerIP);
     }
 
     // Конфликт: эффективный диапазон совпал с диапазоном пира.
@@ -451,7 +471,7 @@
     // заявляю. Пир держит → уступаем всегда (если и мы применены на тот
     // же диапазон — гонка cold boot сходится: оба снимутся, заявки
     // разрешит tie-break). Пир заявляет, мы держим → остаёмся. Оба
-    // заявляют → младший по IP уступает — deadlock'а нет.
+    // заявляют → больший по IP уступает — deadlock'а нет.
     // Офлайн-пир = держит (липкая блокировка: молчащий мог продолжать
     // работу); снимается возвратом пира или peerGone в /settings. Но если
     // мы держим, а он только заявлял, его пропажа нас не снимает.
@@ -463,8 +483,7 @@
       if (peerGone && !peerAlive) return false;   // оператор снял блокировку
       if (peerPort < 0 && appliedBand == eb) return false;  // пир заявлял, мы держим
       if (!peerAlive || peerPort >= 0) return true;         // держит или молчит
-      IPAddress me = myIP[0] ? myIP : FALLBACK_IP;
-      return me[3] > peerIP[3];                   // оба заявляют — младший уступает
+      return weYieldToPeer();                     // оба заявляют — больший уступает
     }
 
     // HW и DXLog CAT не согласны — диагностический флаг (управление по HW)
@@ -526,8 +545,7 @@
       if (!(activePeerClaim() & bit)) return false;
       if (mbHeld() & bit) return false;             // мы держим — заявка не снимает
       if (!peerAlive) return true;                  // офлайн-заявка консервативна
-      IPAddress me = myIP[0] ? myIP : FALLBACK_IP;
-      return me[3] > peerIP[3];                     // оба заявляют — младший уступает
+      return weYieldToPeer();                       // оба заявляют — больший уступает
     }
 
     // Наш желаемый выбор попал в группу, занятую или заявленную пиром.
@@ -542,15 +560,14 @@
       uint8_t bit = (uint8_t)(1 << g);
       bool weHold = (appliedBand == curBand && appliedPort == curPort);
       bool weHoldGroup = (mbHeld() & bit) != 0;
-      IPAddress me = myIP[0] ? myIP : FALLBACK_IP;
       if (activePeerHeld() & bit) {
-        if (weHold) return me[3] > peerIP[3];       // обе держим — больший уступает
-        return true;                                // пир держит, мы нет
+        if (weHold) return weYieldToPeer();           // обе держим — больший уступает
+        return true;                                  // пир держит, мы нет
       }
       if (activePeerClaim() & bit) {
-        if (weHoldGroup) return false;              // мы держим — заявка не снимает
-        if (!peerAlive) return true;                // офлайн-заявка консервативна
-        return me[3] > peerIP[3];                   // обе заявляют — младший уступает
+        if (weHoldGroup) return false;                // мы держим — заявка не снимает
+        if (!peerAlive) return true;                  // офлайн-заявка консервативна
+        return weYieldToPeer();                       // обе заявляют — больший уступает
       }
       return false;
     }
@@ -599,8 +616,15 @@
       // никто и ничто не щёлкает антенными реле под излучением.
       if (txHold && (rb != appliedBand || rp != appliedPort)) return;
       if (rb == appliedBand && rp == appliedPort) return;
+      bool wasApplied = (appliedBand >= 0);
       allRelaysOff();
-      if (rb >= 0) digitalWrite(relayPin(rb, rp), LOW);
+      if (rb >= 0) {
+        if (wasApplied) {              // механическое реле отпускает не instant
+          wdt_reset();
+          delay(RELAY_BREAK_MS);
+        }
+        digitalWrite(relayPin(rb, rp), LOW);
+      }
       driveBandOut(rb);                          // внешний сигнал диапазона
       appliedBand = rb; appliedPort = rp;
       peerTxNow = true;
@@ -629,6 +653,7 @@
         hwBand = s;
         logEv('W', s, 0);
       }
+      noteBandSource();       // holdBand обновляется здесь, а не в effBand()
     }
 
     // b = -1 → текущий диапазон; p = -1 → lastPort
@@ -767,14 +792,26 @@
 
     // ------------------------- ПАРСИНГ ЗАПРОСА -------------------------
 
+    // Первое валидное вхождение key= именно после ? или &, а не просто первое
+    // совпадение подстроки (суффикс вроде xband= не должен прятать band= ниже).
+    const char* findParam(const char* q, const char* key) {
+      char pat[16];
+      snprintf(pat, sizeof(pat), "%s=", key);
+      const char* p = q;
+      while ((p = strstr(p, pat)) != NULL) {
+        if (p == q || p[-1] == '?' || p[-1] == '&') return p;
+        p++;
+      }
+      return NULL;
+    }
+
     // Строгий int: опциональный минус + ≥1 цифра, дальше & / пробел / конец.
     // «2abc», пустое значение и переполнение → def (раньше atoi давал 2/мусор).
     int getParamInt(const char* q, const char* key, int def) {
       char pat[16];
       snprintf(pat, sizeof(pat), "%s=", key);
-      const char* p = strstr(q, pat);
+      const char* p = findParam(q, key);
       if (!p) return def;
-      if (p > q && p[-1] != '?' && p[-1] != '&') return def;
       p += strlen(pat);
       bool neg = (*p == '-');
       if (neg) p++;
@@ -813,8 +850,8 @@
       out[0] = 0;
       char pat[16];
       snprintf(pat, sizeof(pat), "%s=", key);
-      const char* p = strstr(q, pat);
-      if (!p || (p > q && p[-1] != '?' && p[-1] != '&')) return;
+      const char* p = findParam(q, key);
+      if (!p) return;
       p += strlen(pat);
       uint8_t i = 0;
       while (*p && *p != '&' && *p != ' ' && i < n - 1) {
@@ -1527,36 +1564,138 @@
     }
 
     // ------------------------- CAT: DXLog UDP :12060 -------------------------
-    // RadioInfo XML: <Freq> (единицы 0.1 Гц) → диапазон, <isTransmitting> →
-    // TX-заморозка. Принимаем только с catIP (0.0.0.0 = любой источник).
-    // Чужие пакеты на порту — лог 'c' с последним октетом IP: сразу видно,
-    // почему «частота не появляется».
+    // RadioInfo XML: <Freq> в единицах 10 Гц (1402500 = 14 025 000 Гц),
+    // <isTransmitting> → TX-заморозка. XML читается потоково кусками с overlap,
+    // поэтому длинный пакет не обрезается на границе старого буфера 351 байт.
+    // catIP=0.0.0.0 — не «любой источник навсегда», а авто-lock на первый
+    // валидный RadioInfo до таймаута CAT: иначе второй DXLog в сети мог бы
+    // чужим False снять TX-защёлку во время нашей передачи.
+
+    char lcAscii(char c) {
+      return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+    }
+
+    bool matchNoCaseN(const char* p, const char* word, uint8_t n) {
+      for (uint8_t i = 0; i < n; i++) {
+        if (!p[i] || lcAscii(p[i]) != lcAscii(word[i])) return false;
+      }
+      return true;
+    }
+
+    const char* findNoCase(const char* s, const char* needle) {
+      uint8_t nl = strlen(needle);
+      for (; *s; s++)
+        if (matchNoCaseN(s, needle, nl)) return s;
+      return NULL;
+    }
+
+    bool isDigitAscii(char c) { return c >= '0' && c <= '9'; }
+
+    // Число принимаем только вместе с завершающим не-цифровым символом —
+    // иначе на границе куска можно было бы принять обрезанную частоту.
+    bool scanTaggedU32(const char* s, const char* tag, uint32_t& out) {
+      const char* p = findNoCase(s, tag);
+      if (!p) return false;
+      p += strlen(tag);
+      while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+      if (!isDigitAscii(*p)) return false;
+      uint32_t v = 0;
+      uint8_t digits = 0;
+      while (isDigitAscii(*p)) {
+        if (digits < 9) v = v * 10 + (uint8_t)(*p - '0');
+        digits++;
+        p++;
+      }
+      if (!digits || digits > 9 || !*p) return false;
+      out = v;
+      return true;
+    }
+
+    bool scanTaggedBool(const char* s, const char* tag, bool& out) {
+      const char* p = findNoCase(s, tag);
+      if (!p) return false;
+      p += strlen(tag);
+      while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+      if (matchNoCaseN(p, "true", 4))  { out = true;  return true; }
+      if (matchNoCaseN(p, "false", 5)) { out = false; return true; }
+      if (*p == '1')                   { out = true;  return true; }
+      if (*p == '0')                   { out = false; return true; }
+      return false;
+    }
+
+    void noteForeignCat(IPAddress from) {
+      static uint8_t lastOctet = 255;
+      static unsigned long lastLog = 0;
+      if (catDrops < 255) catDrops++;
+      // Чужой DXLog может слать несколько пакетов в секунду; без throttle
+      // кольцевой лог на 96 записей затирался за полминуты.
+      if ((uint8_t)from[3] != lastOctet || millis() - lastLog >= 10000UL) {
+        lastOctet = (uint8_t)from[3];
+        lastLog = millis();
+        logEv('c', (int8_t)from[3], 0);
+      }
+    }
 
     void catReceive() {
       for (uint8_t k = 0; k < 4; k++) {
         int n = catUdp.parsePacket();
         if (n <= 0) return;
-        char buf[352];
-        int len = catUdp.read(buf, sizeof(buf) - 1);
-        if (len <= 0) continue;
-        buf[len] = 0;
-        if (n > len) {                    // хвост пакета — дочитать в никуда,
-          uint8_t dump[32];               // иначе он вернётся «новым» пакетом
-          while (catUdp.read(dump, sizeof(dump)) > 0) {}
-        }
         IPAddress from = catUdp.remoteIP();
-        if (catIP[0] && from != catIP) {
-          if (catDrops < 255) catDrops++;
-          logEv('c', (int8_t)from[3], 0);
+
+        bool radioInfo = false;
+        bool haveFreq = false, haveTx = false;
+        uint32_t freqUnits = 0;
+        bool tx = false;
+        char carry[72];
+        uint8_t clen = 0;
+
+        while (catUdp.available() > 0) {
+          uint8_t chunk[97];
+          int avail = catUdp.available();
+          int want = (avail > 96) ? 96 : avail;
+          int len = catUdp.read(chunk, want);
+          if (len <= 0) break;
+          chunk[len] = 0;
+
+          char work[170];                 // 71 overlap + 96 chunk + NUL
+          memcpy(work, carry, clen);
+          memcpy(work + clen, chunk, len);
+          int wlen = clen + len;
+          work[wlen] = 0;
+
+          if (!radioInfo && findNoCase(work, "RadioInfo")) radioInfo = true;
+          if (!haveFreq) haveFreq = scanTaggedU32(work, "<freq>", freqUnits);
+          if (!haveTx)   haveTx   = scanTaggedBool(work, "<istransmitting>", tx);
+
+          uint8_t keep = (wlen > 71) ? 71 : (uint8_t)wlen;
+          memcpy(carry, work + wlen - keep, keep);
+          clen = keep;
+          carry[clen] = 0;
+        }
+
+        if (!radioInfo) continue;          // чужой UDP на :12060 — не CAT
+
+        bool accept;
+        if (catIP[0]) {
+          accept = (from == catIP);        // явно настроенный фильтр
+        } else {
+          if (!catLockIP[0]) {
+            catLockIP = from;              // первый валидный RadioInfo
+            logEv('C', 8, (int8_t)from[3]);
+          }
+          accept = (from == catLockIP);
+        }
+        if (!accept) {
+          noteForeignCat(from);
           continue;
         }
-        if (!strstr(buf, "RadioInfo")) continue;   // чужой UDP на :12060 — не CAT
+
         lastCatRx = millis();
         catLastFrom = from;
         if (!catActive) { catActive = true; logEv('C', -1, 1); stateVer++; lcdDirty = true; }
-        char* f = strstr(buf, "<Freq>");
-        if (f) {
-          uint32_t nf = (uint32_t)atol(f + 6) * 10;    // DXLog: единицы 0.1 Гц
+
+        if (haveFreq && freqUnits <= 429496729UL) {
+          uint32_t nf = freqUnits * 10;    // DXLog/N1MM: единицы 10 Гц
           if (nf != catFreqHz) { catFreqHz = nf; lcdDirty = true; }
           int8_t nb = freqToBand(catFreqHz);
           if (nb != catBand) {
@@ -1565,14 +1704,10 @@
             stateVer++; lcdDirty = true;
           }
         }
-        char* t = strstr(buf, "Transmitting>");      // isTransmitting/IsTransmitting
-        if (t) {
-          bool tx = (strncmp(t + 13, "True", 4) == 0);
-          if (tx != txHold) {
-            txHold = tx;
-            logEv('C', 9, tx ? 1 : 0);
-            lcdDirty = true;        // без stateVer: веб берёт txh из опроса
-          }
+        if (haveTx && tx != txHold) {
+          txHold = tx;
+          logEv('C', 9, tx ? 1 : 0);
+          lcdDirty = true;        // без stateVer: веб берёт txh из опроса
         }
       }
     }
@@ -1581,6 +1716,7 @@
       catReceive();
       if (catActive && millis() - lastCatRx > CAT_TIMEOUT) {
         catActive = false; catBand = -1; catFreqHz = 0;
+        catLockIP = IPAddress(0, 0, 0, 0); // после потери можно пере lock'нуться
         logEv('C', 0, 0);
         stateVer++; lcdDirty = true;
       }
@@ -1685,6 +1821,7 @@
       lcdDirty = true;
     }
     void exitTest() {
+      if (!testMode) return;             // /tmode?on=0 вне теста — не щёлкать
       testMode = false;
       logEv('T', 0, 0);
       appliedBand = -2;                // форсировать resync к реальному состоянию
@@ -2164,7 +2301,7 @@
         // Уровни разные: антенные реле — LOW-активные, BANK — HIGH-активные
         bool on = (v >= 0) ? (v == 1)
                           : (i < 24 ? digitalRead(pin) != LOW
-                                    : digitalRead(pin) == HIGH);
+                                    : digitalRead(pin) != HIGH);
         if (i < 24) digitalWrite(pin, on ? LOW : HIGH);
         else        digitalWrite(pin, on ? HIGH : LOW);
         testModeUntil = millis() + TEST_MODE_MS;    // активность продлевает тест
@@ -2373,7 +2510,7 @@
     unsigned long sockSeen[MAX_SOCK_NUM] = {0};
     uint8_t       sockPrev[MAX_SOCK_NUM] = {0};
     uint8_t       noListen = 0;             // подряд проходов без LISTEN
-    unsigned long noListenSince = 0;        // когда слушатель впервые пропал
+    unsigned long netLastListenOk = 0;      // millis последнего успешного LISTEN
     void netReset() {
       bb.netr++;                          // диагностика: сбросы чипа в /api/state
       udp.stop();
@@ -2385,7 +2522,6 @@
       memset(sockSeen, 0, sizeof(sockSeen));   // старые метки мгновенно убили бы
       memset(sockPrev, 0, sizeof(sockPrev));   // свежие сокеты
       noListen = 0;
-      noListenSince = 0;
       udpMiss = 0;
       netStart();
     }
@@ -2417,6 +2553,15 @@
         bb.hang = ST_SETUP;
         bb.netr = 0;
         holdBand = -1;                 // .noinit при холодном старте — мусор
+        txHold = false;
+      } else {
+        if (holdBand < -1 || holdBand >= BAND_COUNT) holdBand = -1;
+        if (evHead >= EV_N) {            // частично уцелевшая RAM — не индекс
+          memset(evLog, 0, sizeof(evLog));
+          evHead = 0;
+          evSeq = 0;
+        }
+        txHold = (txHold != 0);          // нормализация мусора в bool
       }
       bb.stage = ST_SETUP;
       if (coldBoot) {                      // лог с прошлого включения не нужен
@@ -2523,9 +2668,10 @@
           logEv('S', i, s);                  // кто и в каком статусе убит
         }
       }
-      if (haveListen) { noListen = 0; noListenSince = 0; }
-      else {
-        if (!noListenSince) noListenSince = millis();
+      if (haveListen) {
+        noListen = 0;
+        netLastListenOk = millis();       // не сбрасывается в netReset()
+      } else {
         noListen++;
       }
       if (udpPeer) udpMiss = 0; else udpMiss++;      // пир — критичный канал
@@ -2566,7 +2712,7 @@
       // Последний рубеж самолечения: LISTEN отсутствует >60с несмотря на
       // janitor и ресеты сети → мягкий рестарт (jmp 0): реле сохранятся,
       // веб оживёт сам. Железная смерть чипа — ребут раз в ~1.5 мин, не хуже.
-      if (noListenSince && millis() - noListenSince > 60000)
+      if (millis() - netLastListenOk > 60000)
         selfRestart();
 
       // Дренируем очередь клиентов до 4 за итерацию — пока loop занят,
