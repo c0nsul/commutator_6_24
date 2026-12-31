@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 7.9 (31.12.2026)
+    * Версия: 7.95 (31.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -50,7 +50,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "7.9";
+    const char FW_VERSION[] = "7.95";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -225,7 +225,7 @@
     // 429: /set → редирект → /, /relaytest → /tmode, прогон v=0 → v=1 реле.
     // Класс передаём числом (uint8_t), НЕ enum/struct в сигнатуре —
     // автопрототипы IDE встают выше объявления типа.
-    enum { RL_C_PAGE, RL_C_API, RL_C_SET, RL_C_TST, RL_C_N };
+    enum { RL_C_PAGE, RL_C_API, RL_C_SET, RL_C_TST, RL_C_DBG, RL_C_DSTATE, RL_C_N };
     struct RlSlot { uint32_t ip; uint32_t ms; };
     RlSlot rlAll[RL_C_N][3];
 
@@ -693,6 +693,8 @@
       c.println(status);
       c.print(F("Content-Type: "));
       c.println(ctype);
+      c.println(F("Cache-Control: no-store, no-cache, must-revalidate"));
+      c.println(F("Pragma: no-cache"));
       c.println(F("Connection: close"));
       c.println();
     }
@@ -1511,7 +1513,8 @@
         if (!catActive) { catActive = true; logEv('C', -1, 1); stateVer++; lcdDirty = true; }
         char* f = strstr(buf, "<Freq>");
         if (f) {
-          catFreqHz = (uint32_t)atol(f + 6) * 10;    // DXLog: единицы 0.1 Гц
+          uint32_t nf = (uint32_t)atol(f + 6) * 10;    // DXLog: единицы 0.1 Гц
+          if (nf != catFreqHz) { catFreqHz = nf; lcdDirty = true; }
           int8_t nb = freqToBand(catFreqHz);
           if (nb != catBand) {
             catBand = nb;
@@ -2068,7 +2071,7 @@
         return testPeer(c);
       }
       if (strcmp(path, "/dstate") == 0) {
-        if (!rateOk(rip, RL_C_API, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+        if (!rateOk(rip, RL_C_DSTATE, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
         return doubleState(c);
       }
       if (strcmp(path, "/debug") == 0) {
@@ -2076,7 +2079,7 @@
         return sendDebugPage(c);
       }
       if (strcmp(path, "/debuglog") == 0) {
-        if (!rateOk(rip, RL_C_API, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+        if (!rateOk(rip, RL_C_DBG, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
         return debugLogJson(c);
       }
       if (strcmp(path, "/help") == 0) {

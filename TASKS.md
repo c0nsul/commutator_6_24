@@ -1,3 +1,14 @@
+# TASKS: mega_web v7.95 — фиксы ревью v7.6 (31.12.2026)
+
+- [x] `sendHead`: `Cache-Control: no-store...` + `Pragma: no-cache`
+- [x] `catReceive`: `lcdDirty` при изменении `catFreqHz`
+- [x] `/debuglog` → `RL_C_DBG`, `/dstate` → `RL_C_DSTATE`
+- [x] Версия 7.95, MANUAL, AGENTS.md, avr-g++ -fsyntax-only, JS-моки
+- [ ] Проверка на плате: TX/RX без залипания, LCD-частота внутри бэнда,
+  отсутствие 429 при открытых главной + /debug + /settings
+
+---
+
 # TASKS: mega_web v7.9 — рабочий экран оператора (31.12.2026)
 
 - [x] Зафиксировать новую иерархию главной: состояние → подключено →
