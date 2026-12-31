@@ -161,6 +161,7 @@
                 "<button onclick=\"location='/labels'\">НАЗВАНИЯ АНТЕНН</button>"
                 "<button onclick=\"location='/mbcfg'\">МУЛЬТИБАНД</button>"
                 "<button onclick=\"location='/relaytest'\">ТЕСТ РЕЛЕ</button>"
+                "<button onclick=\"location='/cattest'\">CAT ТЕСТ</button>"
                 "<button onclick=\"location='/debug'\">DEBUG LOG</button>"
                 "<button class=danger onclick=\"if(confirm('Перезагрузить устройство?'))fetch('/reboot')\">REBOOT</button>"
                 "</div></div></section></div>"

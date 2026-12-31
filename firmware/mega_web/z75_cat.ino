@@ -82,6 +82,16 @@
         if (n <= 0) return;
         IPAddress from = catUdp.remoteIP();
 
+        // Диагностика /cattest: пакет занимает слот кольца до разбора —
+        // видны и отвергнутые, и не-RadioInfo, а не только принятые.
+        CatLogEnt &E = catlog[catlogHead];
+        catlogHead = (uint8_t)((catlogHead + 1) % CATLOG_N);
+        E.ip = from;
+        E.ms = millis();
+        E.plen = 0;
+        E.st = 0;
+        E.flags = 0;
+
         bool radioInfo = false;
         bool haveFreq = false, haveTx = false;
         uint32_t freqUnits = 0;
@@ -97,6 +107,12 @@
           if (len <= 0) break;
           chunk[len] = 0;
 
+          // первые 64 байта — в кольцо для сырого дампа
+          uint8_t room = (uint8_t)(sizeof(E.data) - E.plen);
+          uint8_t cp = ((uint8_t)len < room) ? (uint8_t)len : room;
+          memcpy(E.data + E.plen, chunk, cp);
+          E.plen = (uint8_t)(E.plen + cp);
+
           char work[170];                 // 71 overlap + 96 chunk + NUL
           memcpy(work, carry, clen);
           memcpy(work + clen, chunk, len);
@@ -104,8 +120,15 @@
           work[wlen] = 0;
 
           if (!radioInfo && findNoCase(work, "RadioInfo")) radioInfo = true;
-          if (!haveFreq) haveFreq = scanTaggedU32(work, "<freq>", freqUnits);
-          if (!haveTx)   haveTx   = scanTaggedBool(work, "<istransmitting>", tx);
+          if (!haveFreq) {
+            haveFreq = scanTaggedU32(work, "<freq>", freqUnits);
+            if (haveFreq) E.flags |= 1;
+          }
+          if (!(E.flags & 2) && findNoCase(work, "transmitting")) E.flags |= 2;
+          if (!haveTx) {
+            haveTx = scanTaggedBool(work, "<istransmitting>", tx);
+            if (haveTx) E.flags |= 4;
+          }
 
           uint8_t keep = (wlen > 71) ? 71 : (uint8_t)wlen;
           memcpy(carry, work + wlen - keep, keep);
@@ -135,10 +158,12 @@
           accept = (catLockIP[0] && from == catLockIP);
         }
         if (!accept) {
+          E.st = 1;                      // /cattest: дошёл, но отвергнут
           noteForeignCat(from);
           continue;
         }
 
+        E.st = 2;                        // /cattest: принят
         lastCatRx = millis();
         catLastFrom = from;
         if (!catActive) { catActive = true; logEv('C', -1, 1); stateVer++; lcdDirty = true; }

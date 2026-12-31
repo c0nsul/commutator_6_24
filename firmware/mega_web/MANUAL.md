@@ -363,7 +363,7 @@ W5100; у W5500 сокетов 8, но текущие платы использ�
 
 | Метод | Назначение | Лимит/IP |
 |---|---|---|
-| `GET /`, `/settings`, `/labels`, `/relaytest`, `/debug`, `/help` | Страницы | 40 мс |
+| `GET /`, `/settings`, `/labels`, `/relaytest`, `/debug`, `/help`, `/cattest` | Страницы | 40 мс |
 | `GET /debuglog` | JSON лога для /debug | 80 мс |
 | `GET /api/band` | `{"band","port"}` | 80 мс |
 | `GET /api/state` | `band, port` (желаемые), `ab, ap` (применённые), `blk`, `peer, pport, hears, hw, hs, sk, up, rst, hang, ver, fw, ca, cb, cf, cd, txh, ms` | 80 мс |

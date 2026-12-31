@@ -194,6 +194,10 @@
         if (!rateOk(rip, RL_C_DSTATE, RL_API_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
         return doubleState(c);
       }
+      if (strcmp(path, "/cattest") == 0) {
+        if (!rateOk(rip, RL_C_PAGE, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+        return sendCatTestPage(c);
+      }
       if (strcmp(path, "/debug") == 0) {
         if (!rateOk(rip, RL_C_PAGE, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
         return sendDebugPage(c);

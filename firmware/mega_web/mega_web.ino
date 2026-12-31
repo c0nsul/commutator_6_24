@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 8.5 (31.12.2026)
+    * Версия: 8.6 (31.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -74,7 +74,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "8.5";
+    const char FW_VERSION[] = "8.6";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -241,6 +241,24 @@
     IPAddress     catLastFrom;          // откуда пришёл последний пакет
     IPAddress     catLockIP;            // авто-источник при catIP=0.0.0.0
     bool          catSockDead = false;  // janitor: CAT-сокет переоткрывался
+
+    // Диагностика CAT для /cattest: кольцо последних UDP-пакетов на :12060.
+    // Храним начало пакета (сырые байты) + откуда/когда/итог разбора — видно,
+    // доходят ли пакеты, кто их шлёт, не режет ли фильтр и есть ли tx-тег.
+    // st: 0 = не RadioInfo, 1 = отвергнут фильтром, 2 = принят.
+    // flags: бит0 — частота распознана, бит1 — тег transmitting виден,
+    //        бит2 — значение tx распознано.
+    struct CatLogEnt {
+      uint8_t  data[64];
+      IPAddress ip;
+      uint32_t ms;
+      uint8_t  plen;
+      uint8_t  st;
+      uint8_t  flags;
+    };
+    const uint8_t   CATLOG_N = 4;
+    CatLogEnt       catlog[CATLOG_N];
+    uint8_t         catlogHead = 0;
 
     bool txCatKnown() { return txCatIP[0] != 0; }
 
