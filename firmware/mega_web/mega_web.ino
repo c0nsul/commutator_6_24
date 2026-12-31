@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 8.7 (31.12.2026)
+    * Версия: 8.8 (31.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -74,7 +74,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "8.7";
+    const char FW_VERSION[] = "8.8";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -259,6 +259,9 @@
     const uint8_t   CATLOG_N = 4;
     CatLogEnt       catlog[CATLOG_N];
     uint8_t         catlogHead = 0;
+    // Последнее распознанное IsTransmitting в ПРИНЯТОМ потоке:
+    // -1 — ещё не было, 0 — false, 1 — true. Для /cattest.
+    int8_t catTxLast = -1;
 
     bool txCatKnown() { return txCatIP[0] != 0; }
 

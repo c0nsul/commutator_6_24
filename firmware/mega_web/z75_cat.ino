@@ -124,10 +124,24 @@
             haveFreq = scanTaggedU32(work, "<freq>", freqUnits);
             if (haveFreq) E.flags |= 1;
           }
-          if (!(E.flags & 2) && findNoCase(work, "transmitting")) E.flags |= 2;
+          if (!(E.flags & 2)) {
+            const char* mt = findNoCase(work, "transmitting");
+            if (mt) {
+              E.flags |= 2 | 16;    // 16: дамп — контекст вокруг тега, не шапка
+              // Заголовок XML одинаков во всех пакетах и ничего не даёт;
+              // диагностическое золото — сам тег и его значение.
+              int off = (int)(mt - work) - 16;
+              if (off < 0) off = 0;
+              int av = wlen - off;
+              uint8_t cp2 = (av > (int)sizeof(E.data)) ? (uint8_t)sizeof(E.data)
+                                                       : (uint8_t)av;
+              memcpy(E.data, work + off, cp2);
+              E.plen = cp2;
+            }
+          }
           if (!haveTx) {
             haveTx = scanTaggedBool(work, "<istransmitting>", tx);
-            if (haveTx) E.flags |= 4;
+            if (haveTx) { E.flags |= 4; if (tx) E.flags |= 8; }  // 8: значение true
           }
 
           uint8_t keep = (wlen > 71) ? 71 : (uint8_t)wlen;
@@ -178,6 +192,7 @@
             stateVer++; lcdDirty = true;
           }
         }
+        if (haveTx) catTxLast = tx ? 1 : 0;   // последнее значение в потоке
         if (haveTx && tx != txHold) {
           if (tx) txCatRemember(from);     // только этот источник снимет TX
           else    txCatForget();

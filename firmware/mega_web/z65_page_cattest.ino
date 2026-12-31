@@ -65,6 +65,13 @@
         c.print(F(" · источник TX "));
         printIp4(c, txCatAddress());
       }
+      if (catTxLast >= 0) {
+        c.print(F(" · DXLog шлёт IsTransmitting="));
+        if (catTxLast) c.print(F("<span class=bad>true</span>"));
+        else           c.print(F("false"));
+      } else {
+        c.print(F(" · значение IsTransmitting ни разу не распознано"));
+      }
       c.print(F("</td></tr>"));
 
       c.print(F("<tr><td class=k>Фильтр catIP</td><td class=mono>"));
@@ -117,9 +124,15 @@
                     "пакеты игнорируются, счётчик выше.</div>"));
         if (anyAcc) {
           if (accTxParsed)
-            c.print(F("<div class=hint><b>TX-статус приходит и распознаётся</b> — "
-                      "переключение TX/RX должно работать. Проверьте в момент передачи: "
-                      "строка TX выше должна стать красной.</div>"));
+            c.print(F("<div class=hint><b>TX-статус приходит и распознаётся.</b> "
+                      "Смотрите колонку разбора пакетов ниже:<br>"
+                      "1. <span class=bad>tx=true</span> в КАЖДОМ пакете — DXLog "
+                      "считает, что передача идёт постоянно: проверьте, не залипла "
+                      "ли передача (MOX) в Thetis или в самом DXLog.<br>"
+                      "2. tx=false даже в момент передачи в Thetis — внешний PTT "
+                      "не доходит до DXLog: RadioInfo отражает только передачу, "
+                      "запущенную самим логгером (особенность формата N1MM).<br>"
+                      "3. tx=true только при реальной передаче — цепочка работает.</div>"));
           else if (accTxTag)
             c.print(F("<div class='hint wb'><b>Тег transmitting в пакетах есть, "
                       "но значение не распознано.</b><br>Пришлите сырой дамп ниже — "
@@ -137,7 +150,7 @@
 
       // ---- кольцо последних пакетов ----
       c.print(F("<div class=sec-k><b>Последние UDP-пакеты на :12060</b>"
-                "<span>новые сверху, макс 4; сохранены первые 64 байта</span></div>"
+                "<span>новые сверху, макс 4; дамп: 64 байта вокруг тега transmitting, если он есть</span></div>"
                 "<div class=card><table>"));
       bool shown = false;
       for (uint8_t k = 0; k < CATLOG_N; k++) {
@@ -162,7 +175,10 @@
         if (catlog[idx].st == 2) {
           c.print((catlog[idx].flags & 1) ? F("freq+") : F("freq−"));
           c.print(' ');
-          if (catlog[idx].flags & 4) c.print(F("tx-тег+"));
+          if (catlog[idx].flags & 4) {
+            if (catlog[idx].flags & 8) c.print(F("<span class=bad>tx=true</span>"));
+            else c.print(F("tx=false"));
+          }
           else if (catlog[idx].flags & 2) c.print(F("tx-тег нераспознан"));
           else c.print(F("tx-тега нет"));
         } else c.print('—');
