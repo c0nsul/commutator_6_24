@@ -37,7 +37,12 @@ function cfgFile() {
       if (!t || t[0] === "#" || t[0] === ";") continue;
       const eq = t.indexOf("=");
       if (eq < 1) continue;
-      out[t.slice(0, eq).trim().toLowerCase()] = t.slice(eq + 1).trim();
+      let val = t.slice(eq + 1);
+      // Инлайн-комментарий: всё после # или ; отбрасываем.
+      // В наших значениях (IP, числа, hostname) эти символы не встречаются.
+      const cm = val.search(/[#;]/);
+      if (cm >= 0) val = val.slice(0, cm);
+      out[t.slice(0, eq).trim().toLowerCase()] = val.trim();
     }
   } catch (e) { /* нет cfg — работаем на умолчаниях/CLI */ }
   return out;
