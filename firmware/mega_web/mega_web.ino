@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 7.1 (30.12.2026)
+    * Версия: 7.2 (31.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -47,7 +47,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "7.1";
+    const char FW_VERSION[] = "7.2";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -100,6 +100,9 @@
                                           14000000, 21000000, 28000000};
     const uint32_t FREQ_HI[BAND_COUNT] = {2000000, 3800000, 7350000,
                                           14350000, 21450000, 29700000};
+    // Мультибанд-группы: порты одной антенны на тройнике (bit = band*4+port).
+    // Групп до 7 — столько влезает в свободные биты p[4] пакета пира.
+    const uint8_t      MB_GROUPS      = 7;
     const uint16_t     PEER_SEND_MS     = 300;   // период, когда пир слышен
     const uint16_t     PEER_SEND_OFF_MS = 2000;  // пира нет: ARP блокирует ~0.4с
     const uint32_t     PEER_LOST_MS     = 5000;  // нет пакетов → peerAlive=false
@@ -136,6 +139,7 @@
     const uint16_t EE_LABELS   = 24;
     const uint16_t EE_GONE     = 408;   // = EE_LABELS + BAND*PORT*LABEL_LEN
     const uint16_t EE_CAT      = 412;   // catIP: источник DXLog (4 байта)
+  const uint16_t EE_MB       = 416;   // mbMask[7] по 4 байта → 416..443
     const uint8_t  LABEL_LEN   = 16;   // 15 символов + '\0'
 
     // ------------------------- СОСТОЯНИЕ -------------------------
@@ -182,6 +186,9 @@
     IPAddress     catIP;                // фильтр источника; 0.0.0.0 = любой
     IPAddress     catLastFrom;          // откуда пришёл последний пакет
     bool          catSockDead = false;  // janitor: CAT-сокет переоткрывался
+    // Мультибанд: наши маски портов-участников и группы, занятые пиром
+    uint32_t      mbMask[MB_GROUPS];
+    uint8_t       peerHeld = 0;         // sticky, как peerBand
     bool      rebootPending = false; // /reboot: jmp 0 после отправки ответа
     bool          beat     = false;  // мигающая * на LCD
     unsigned long lastBeat = 0;
@@ -295,6 +302,9 @@
         EEPROM.update(EE_PEER + i, peerIP[i]);
         EEPROM.update(EE_CAT + i, catIP[i]);
       }
+      for (uint8_t g = 0; g < MB_GROUPS; g++)
+        for (uint8_t i = 0; i < 4; i++)
+          EEPROM.update(EE_MB + g * 4 + i, (mbMask[g] >> (8 * i)) & 0xFF);
       for (uint8_t i = 0; i < 6; i++) EEPROM.update(EE_MAC + i, mac[i]);
       for (uint8_t b = 0; b < BAND_COUNT; b++)
         for (uint8_t p = 0; p < PORT_COUNT; p++)
@@ -310,6 +320,7 @@
       myIP   = IPAddress(0, 0, 0, 0);      // 0.0.0.0 → fallback 192.168.0.10
       peerIP = FALLBACK_PEER;
       catIP  = IPAddress(0, 0, 0, 0);      // 0.0.0.0 → CAT принимаем с любого
+    memset(mbMask, 0, sizeof(mbMask));   // мультибанд-групп нет
       genMac();
       memset(labels, 0, sizeof(labels));
       peerGone = false;
@@ -334,6 +345,12 @@
         catIP[i]  = EEPROM.read(EE_CAT + i);
       }
       if (catIP[0] == 255) catIP = IPAddress(0, 0, 0, 0);   // EEPROM не писали
+    for (uint8_t g = 0; g < MB_GROUPS; g++) {
+      uint32_t m = 0;
+      for (uint8_t i = 0; i < 4; i++)
+        m |= (uint32_t)EEPROM.read(EE_MB + g * 4 + i) << (8 * i);
+      mbMask[g] = m & 0xFFFFFFUL;        // только 24 бита портов
+    }
       for (uint8_t i = 0; i < 6; i++) mac[i] = EEPROM.read(EE_MAC + i);
       if (mac[0] != 0x02 || mac[1] != 0xDE || mac[2] != 0xAD) {   // мусор → новый MAC
         genMac();
@@ -412,6 +429,46 @@
       return hwBand >= 0 && catActive && catBand >= 0 && catBand != hwBand;
     }
 
+    // ------------------------- МУЛЬТИБАНД-ГРУППЫ -------------------------
+    // Антенна на тройнике забирает по порту с разных диапазонов. Пока наши
+    // реле стоят на члене группы — группа «занята нами» (маска уходит пиру
+    // в p[4]). Группа, занятая пиром, блокирует наши порты-члены на выбор.
+
+    uint8_t mbHeld() {                 // группы, которые мы реально держим
+      if (appliedBand < 0 || appliedPort < 0) return 0;
+      uint32_t bit = 1UL << (appliedBand * PORT_COUNT + appliedPort);
+      uint8_t m = 0;
+      for (uint8_t g = 0; g < MB_GROUPS; g++)
+        if (mbMask[g] & bit) m |= 1 << g;
+      return m;
+    }
+
+    int8_t mbGroupOf(uint8_t b, uint8_t p) {   // группа порта или -1
+      uint32_t bit = 1UL << (b * PORT_COUNT + p);
+      for (uint8_t g = 0; g < MB_GROUPS; g++)
+        if (mbMask[g] & bit) return (int8_t)g;
+      return -1;
+    }
+
+    // Порт запрещён к выбору: входит в группу, занятую пиром
+    bool mbBlocked(uint8_t b, uint8_t p) {
+      if (!peerHeld || (peerGone && !peerAlive)) return false;
+      uint32_t bit = 1UL << (b * PORT_COUNT + p);
+      for (uint8_t g = 0; g < MB_GROUPS; g++)
+        if ((peerHeld >> g & 1) && (mbMask[g] & bit)) return true;
+      return false;
+    }
+
+    // Наш текущий выбор попал в группу, занятую пиром (гонка захвата):
+    // уступаем, если мы младше по IP — детерминированный победитель.
+    bool mbYield() {
+      if (curBand < 0 || curPort < 0 || !peerHeld) return false;
+      if (peerGone && !peerAlive) return false;
+      IPAddress me = myIP[0] ? myIP : FALLBACK_IP;
+      if (me[3] <= peerIP[3]) return false;        // мы старше — держим
+      return mbBlocked((uint8_t)curBand, (uint8_t)curPort);
+    }
+
     // Применяет (band, port) к реле, если изменилось
     void syncRelays() {
       if (testMode) return;                    // тест реле — штатная логика молчит
@@ -429,8 +486,8 @@
       if (!peerAlive && (long)(millis() - bootGraceUntil) < 0) return;
 
       int8_t rb = nb, rp = np;
-      if (bandConflict()) { rb = -1; rp = -1; }    // КАТЕГОРИЧЕСКИ: диапазон занят
-                                                // пиром — наши реле НЕ коммутируем
+      if (bandConflict() || mbYield()) { rb = -1; rp = -1; }  // КАТЕГОРИЧЕСКИ:
+                               // диапазон/антенна заняты пиром — не коммутируем
       // TX: полная заморозка — реле (включая выход диапазона) держат текущее
       // состояние, пока трансивер не вернётся в RX. Защита от дурака:
       // никто и ничто не щёлкает антенными реле под излучением.
@@ -480,6 +537,9 @@
       if (band != src) return 423;               // иной диапазон сменить нельзя —
       // занято пиром — как в bandConflict(): peerGone при офлайне снимает
       if (band == peerBand && !(peerGone && !peerAlive)) return 409;
+      // порт в группе, занятой пиром (мультибанд-антенна) — запрет выбора
+      int8_t rp2 = (p >= 0) ? (int8_t)p : (int8_t)lastPort[band];
+      if (mbBlocked((uint8_t)band, (uint8_t)rp2)) return 409;
 
       /* ВЕБ-ВЫБОР ДИАПАЗОНА ОТКЛЮЧЁН — нет аппаратных средств смены диапазона,
         его задаёт контроллер 6×2. Оставлено на случай расширения:
@@ -739,6 +799,7 @@
                 // туда случайно при выборе порта
                 ".ed{display:block;margin:16px auto 0;background:none;border:0;"
                 "color:#777;font-size:12px;cursor:pointer;padding:4px}"
+                ".mbc{font-size:11px;color:#da6;margin-top:2px}"
                 "a{color:#8af;font-size:13px}"
                 // верхнее меню (общее для всех страниц)
                 ".menu{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px;"
@@ -820,6 +881,7 @@
       bool conflict = bandConflict();
       if (conflict) c.print(F("<div class=warn>ДИАПАЗОН ЗАНЯТ!!!!!</div>"));
       if (txHold) c.print(F("<div class=warn>TX — КОММУТАЦИЯ ЗАМОРОЖЕНА</div>"));
+      if (mbYield()) c.print(F("<div class=warn>АНТЕННА ЗАНЯТА ВТОРОЙ СТАНЦИЕЙ</div>"));
 
       // Диапазоны — цветные квадраты (индикаторы, выбор только аппаратно)
       c.print(F("<div class=lbl>Диапазоны:</div><div class=bands>"));
@@ -844,9 +906,11 @@
           // Зелёный = реле физически включено (при конфликте ничего не включено)
           bool act = (curBand == appliedBand && appliedPort >= 0 &&
                       p == (uint8_t)appliedPort);
+          bool mbm = mbGroupOf((uint8_t)curBand, p) >= 0;   // член группы
+          bool mbb = mbBlocked((uint8_t)curBand, p);        // занят пиром
           c.print(F("<div class=pwrap><button class='port "));
-          c.print(act ? F("on") : F("off"));
-          if (conflict || txHold) {
+          c.print(act ? F("on") : (mbb ? F("busy") : F("off")));
+          if (conflict || txHold || mbb) {
             c.print(F(" dis' disabled>"));
           } else {
             snprintf(buf, sizeof(buf),
@@ -861,8 +925,11 @@
           }
           snprintf(buf, sizeof(buf),
                   "</button><button class=ed onclick=\"edL(%d,%u,'%s')\">"
-                  "✎ править</button></div>", curBand, p, labels[curBand][p]);
+                  "✎ править</button><a class=ed href='/mbcfg'>MB</a>",
+                  curBand, p, labels[curBand][p]);
           c.print(buf);
+          if (mbm) c.print(F("<div class=mbc>multiband</div>"));
+          c.print(F("</div>"));
         }
         c.print(F("</div>"));
       } else {
@@ -947,6 +1014,7 @@
                 "<pre id=tr></pre>"
                 "<button onclick=\"if(confirm('Перезагрузить устройство?'))fetch('/reboot')\">Reboot</button>"
                 "<button onclick=\"location='/relaytest'\">ТЕСТ РЕЛЕ</button>"
+                "<button onclick=\"location='/mbcfg'\">МУЛЬТИБАНД</button>"
                 "<button onclick=\"location='/debug'\">DEBUG LOG</button>"
                 "<div class=note>Состояние (обновляется каждые 2 с):</div>"
                 "<pre id=st style='text-align:left;font-size:12px;display:inline-block'></pre>"
@@ -996,6 +1064,7 @@
       peerReset();                        // блокировка не канает: забываем всё
       peerBand = -1;
       peerPort = -1;
+      peerHeld = 0;
     }
 
     void peerReceive() {
@@ -1023,9 +1092,12 @@
           stateVer++;
           lcdDirty = true;
         }
-        bool hears = p[4] != 0;
-        if (b == peerBand && pp == peerPort && hears == peerHearsUs) continue;
-        peerBand = b; peerPort = pp; peerHearsUs = hears;
+        // p[4]: bit0 = «я вас слышу», биты 1-7 = маска занятых mb-групп
+        bool hears = (p[4] & 1) != 0;
+        uint8_t held = p[4] >> 1;
+        if (b == peerBand && pp == peerPort && hears == peerHearsUs &&
+            held == peerHeld) continue;
+        peerBand = b; peerPort = pp; peerHearsUs = hears; peerHeld = held;
         stateVer++;
         lcdDirty = true;              // конфликт мог появиться/исчезнуть
       }
@@ -1044,7 +1116,7 @@
       int8_t sp = (appliedBand >= 0) ? appliedPort : curPort;
       const uint8_t p[PEER_PKT_LEN] = {PEER_MAGIC0, PEER_MAGIC1, (uint8_t)sb,
                                       (uint8_t)sp,
-                                      (uint8_t)peerAlive};
+                                      (uint8_t)(peerAlive | (mbHeld() << 1))};
       if (udp.beginPacket(peerIP, PEER_PORT)) {
         udp.write(p, sizeof(p));
         if (!udp.endPacket()) logEv('p', 1, 0);   // TX не ушёл
@@ -1133,6 +1205,65 @@
                 peerIP[0], peerIP[1], peerIP[2], peerIP[3]);
       }
       sendJson(c, "200 OK", out);
+    }
+
+    // ------------------------- МУЛЬТИБАНД (/mbcfg) -------------------------
+
+    void sendMbCfgPage(Print &c) {
+      sendHead(c, "200 OK", "text/html; charset=utf-8");
+      c.print(F("<!DOCTYPE html><html><head><meta charset=utf-8>"
+                "<meta name=viewport content='width=device-width'>"
+                "<title>Мультибанд</title><style>"
+                "body{font-family:sans-serif;background:#222;color:#eee;"
+                "text-align:center;margin:10px}"
+                ".grp{border:1px solid #444;border-radius:10px;margin:12px auto;"
+                "padding:10px;max-width:560px;text-align:left}"
+                ".row{display:flex;gap:10px;align-items:center;margin:4px 0}"
+                ".bd{width:48px;font-weight:700;color:#8af;text-align:right}"
+                "button{border:0;border-radius:8px;padding:6px 12px;cursor:pointer;"
+                "font-size:14px;background:#666;color:#fff;margin:4px}"
+                "label{font-size:12px;color:#999}"
+                ".note{color:#aa8;font-size:13px;text-align:center}a{color:#8af}"
+                "</style></head><body><h3>МУЛЬТИБАНД-ГРУППЫ</h3>"
+                "<div class=note>Группа = порты одной антенны на тройнике "
+                "(по одному на диапазон). Пока антенна занята — её порты "
+                "блокируются у второй станции. Отметьте НАШИ порты-члены.<br>"
+                "Тот же номер группы настройте и на второй плате — под её "
+                "порты. Пустая группа не действует; «Удалить» = маска 0.</div>"));
+
+      char buf[80];
+      for (uint8_t g = 0; g < MB_GROUPS; g++) {
+        snprintf(buf, sizeof(buf),
+                "<div class=grp id=g%u><b>Группа %u</b>", g, g);
+        c.print(buf);
+        if (!mbMask[g]) c.print(F(" <span class=note>(пустая)</span>"));
+        for (uint8_t b = 0; b < BAND_COUNT; b++) {
+          snprintf(buf, sizeof(buf), "<div class=row><span class=bd>%s</span>",
+                  BAND_NAMES[b]);
+          c.print(buf);
+          for (uint8_t p = 0; p < PORT_COUNT; p++) {
+            snprintf(buf, sizeof(buf),
+                    "<label><input type=checkbox data-i=%u%s>P%u</label>",
+                    b * PORT_COUNT + p,
+                    (mbMask[g] >> (b * PORT_COUNT + p) & 1) ? " checked" : "",
+                    p + 1);
+            c.print(buf);
+          }
+          c.print(F("</div>"));
+        }
+        snprintf(buf, sizeof(buf),
+                "<button onclick=\"save(%u)\">Сохранить</button>"
+                "<button onclick=\"del(%u)\">Удалить</button></div>", g, g);
+        c.print(buf);
+      }
+      c.print(F("<div class=note><a href='/'>← На главную</a> · "
+                "<a href='/settings'>Настройки</a></div>"
+                "<script>function save(g){var m=0;"
+                "document.querySelectorAll('#g'+g+' input')"
+                ".forEach(function(cb){if(cb.checked)m|=(1<<+cb.dataset.i)});"
+                "location='/mbset?g='+g+'&m='+m.toString(16)}"
+                "function del(g){if(confirm('Удалить группу '+g+'?'))"
+                "location='/mbset?g='+g+'&m=0'}</script></body></html>"));
     }
 
     // ------------------------- ТЕСТ РЕЛЕ (/relaytest) -------------------------
@@ -1263,10 +1394,12 @@
                 "S=сокет убит(индекс,статус hex) N=сеть(0=netReset,1=begin,2=CAT-sock) "
                 "P=пир(диапазон,1=жив/0=lost) W=HW-диапазон R=реле(band,port) "
                 "T=тест p=UDP-отправка не удалась B=boot(1=холод) X=рестарт(этап) "
-                "C=CAT(band/9=TX,1=жив/0=lost) c=чужой UDP(октет IP)</div>"
+                "C=CAT(band/9=TX,1=жив/0=lost) c=чужой UDP(октет IP) "
+                "M=мультибанд(группа,1=есть/0=удалена)</div>"
                 "<script>var T={'H':'HTTP req','h':'HTTP ok','S':'sock kill',"
                 "'N':'net','P':'peer','W':'HW band','R':'relay','T':'test',"
-                "'p':'UDP fail','B':'boot','X':'restart','C':'CAT','c':'CAT drop'};"
+                "'p':'UDP fail','B':'boot','X':'restart','C':'CAT','c':'CAT drop',"
+                "'M':'multiband'};"
                 "function poll(){fetch('/debuglog').then(function(r){"
                 "if(!r.ok)throw 'HTTP '+r.status;return r.json()})"
                 ".then(function(j){"
@@ -1491,6 +1624,30 @@
         catIP = nip;                         // 0.0.0.0 разрешён = любой источник
         saveNet();
         return redirect(c, "/settings");
+      }
+      if (strcmp(path, "/mbcfg") == 0) {
+        if (!rateOk(rip, RL_C_PAGE, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+        return sendMbCfgPage(c);
+      }
+      if (strncmp(path, "/mbset?", 7) == 0) {
+        if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+        int g = getParamInt(path, "g", -1);
+        char ms[12];
+        getParamStr(path, "m", ms, sizeof(ms));
+        uint32_t m = strtoul(ms, NULL, 16) & 0xFFFFFFUL;
+        if (g < 0 || g >= MB_GROUPS)
+          return sendErr(c, "400 Bad Request", "Некорректная группа");
+        // Порт живёт в одной группе: снимаем эти биты с остальных масок
+        for (uint8_t i = 0; i < MB_GROUPS; i++)
+          if (i != (uint8_t)g) mbMask[i] &= ~m;
+        mbMask[g] = m;
+        for (uint8_t i = 0; i < MB_GROUPS; i++)
+          for (uint8_t j = 0; j < 4; j++)
+            EEPROM.update(EE_MB + i * 4 + j, (mbMask[i] >> (8 * j)) & 0xFF);
+        logEv('M', (int8_t)g, (int8_t)(m ? 1 : 0));
+        stateVer++;
+        lcdDirty = true;
+        return redirect(c, "/mbcfg");
       }
       if (strncmp(path, "/setgone?", 9) == 0) {
         if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
