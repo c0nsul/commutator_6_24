@@ -5,6 +5,7 @@ const { execFileSync } = require("child_process");
 const path = require("path");
 
 const steps = [
+  ["avr-g++ syntax (склейка .ino + автопрототипы)", "build_ino.js"],
   ["extract_js + node --check", "extract_js.js"],
   ["UI smoke главной", "ui_smoke.js"],
   ["модель арбитража", "arbitration_sim.js"],
@@ -18,7 +19,7 @@ for (const [name, file] of steps) {
   try {
     const out = execFileSync(process.execPath, [path.join(__dirname, file)], { encoding: "utf8" });
     process.stdout.write(out.replace(/^/gm, "  ").split("\n").filter(l => !/^\s*scenario|^\s*test \d|^\s*===/.test(l) || true).join("\n"));
-    if (!/ALL PASS|БУФЕРЫ ДОСТАТОЧНЫ|scripts found/.test(out)) {
+    if (!/ALL PASS|БУФЕРЫ ДОСТАТОЧНЫ|scripts found|syntax: OK/.test(out)) {
       console.error("  !! неожиданное завершение без ALL PASS");
       fail++;
     }

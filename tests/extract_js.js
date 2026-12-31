@@ -8,8 +8,17 @@
 const fs = require("fs");
 const path = require("path");
 
-const INO = path.join(__dirname, "..", "firmware", "mega_web", "mega_web.ino");
+const SKETCH = path.join(__dirname, "..", "firmware", "mega_web");
 const OUT = path.join(__dirname, "out");
+
+// Скетч разбит на вкладки: mega_web.ino первым, дальше по алфавиту —
+// как в препроцессинге Arduino IDE. Порядок важен: склейка c.print
+// должна идти в том же порядке, что и в прошивке.
+function sketchSources() {
+  const files = fs.readdirSync(SKETCH).filter(f => f.endsWith(".ino")).sort();
+  files.sort((a, b) => (a === "mega_web.ino" ? -1 : b === "mega_web.ino" ? 1 : a < b ? -1 : a > b ? 1 : 0));
+  return files.map(f => fs.readFileSync(path.join(SKETCH, f), "utf8")).join("\n");
+}
 
 function stripComments(src) {
   // Убирает // и /* */ комментарии, не трогая строковые литералы и char-литералы.
@@ -156,7 +165,7 @@ function extractPrints(src) {
 }
 
 function main() {
-  const src = stripComments(fs.readFileSync(INO, "utf8"));
+  const src = stripComments(sketchSources());
   const parts = extractPrints(src);
   const blob = parts.join("");
   fs.mkdirSync(OUT, { recursive: true });
@@ -176,4 +185,5 @@ function main() {
   console.log("scripts found: " + scripts.length);
   if (!scripts.length) { console.error("FAIL: ни одного <script>"); process.exit(1); }
 }
-main();
+if (require.main === module) main();
+module.exports = { stripComments, extractPrints, sketchSources };

@@ -4,7 +4,17 @@
 - Любые правки прошивки → **версия +0.1**.
 - `mega_web`: менять `FW_VERSION` (одно место) + строку `Версия:` в шапке файла.
   Версия выводится: LCD при загрузке, `/`, `/settings`, `/api/state` (`"fw"`), Serial.
-- Текущая версия: mega_web **v8.3** (UDP-протокол **8 байт** — добавлены
+- Текущая версия: mega_web **v8.4** (поведение идентично v8.3 — чистая
+  структурная разбивка монолита на вкладки `.ino`, протокол без изменений).
+  Скетч разбит на 17 вкладок: `mega_web.ino` (константы, EEPROM-карта,
+  состояние, WDT/чёрный ящик, утилиты, setup/loop) + модули `z10`..`z95`
+  по подсистемам (storage/band/multiband/select/httpd/pages/peer/cfgsync/
+  cat/lcd/routes/net). IDE склеивает вкладки в один translation unit:
+  `mega_web.ino` первым, остальные по алфавиту (поэтому числовые
+  префиксы), прототипы функций генерируются автоматически — пользовательские
+  типы в сигнатурах функций верхнего уровня по-прежнему запрещены.
+  Раскладка описана в шапке `mega_web.ino`. Правило: новая функциональность
+  идёт в тематический модуль, а не в главный файл. **v8.3** (UDP-протокол **8 байт** — добавлены
   `p[6]`/`p[7]` = cfgVer/cfgCrc для синхронизации конфига; несовместим с ≤v8.2,
   прошивать обе платы). Синхронизация labels+mbMask между платами: правка на
   любой стороне (`/label`, `/mbset`) инкрементирует `cfgVer` (EEPROM 444);
@@ -124,24 +134,18 @@
 
 ## Проверка компиляции без Arduino IDE
 ```bash
-A15=/c/Users/d.shustik/AppData/Local/Arduino15
-CORE=$A15/packages/arduino/hardware/avr/1.8.6
-GCC=$A15/packages/arduino/tools/avr-gcc/7.3.0-atmel3.6.1-arduino7/bin
-{ echo '#include <Arduino.h>'; sed 's/lcd\.begin();/lcd.init();/' firmware/mega_web/mega_web.ino; } > /tmp/x.cpp
-"$GCC/avr-g++" -fsyntax-only -Wall -Os -mmcu=atmega2560 -DF_CPU=16000000L \
-  -DARDUINO=10806 -DARDUINO_AVR_MEGA2560 -DARDUINO_ARCH_AVR -std=gnu++11 \
-  -I"$CORE/cores/arduino" -I"$CORE/variants/mega" \
-  -I"$A15/libraries/Ethernet/src" -I"$A15/libraries/Ethernet/src/utility" \
-  -I"/c/Users/d.shustik/Documents/Arduino/libraries/LiquidCrystal_I2C" \
-  -I"$CORE/libraries/SPI/src" -I"$CORE/libraries/Wire/src" \
-  -I"$CORE/libraries/EEPROM/src" /tmp/x.cpp
+node tests/build_ino.js    # склейка .ino + автопрототипы + avr-g++ -fsyntax-only
+node tests/run_all.js      # компиляция + все host-проверки
 ```
+`build_ino.js` имитирует препроцессинг IDE: `mega_web.ino` первым, остальные
+`.ino` по алфавиту, `#include <Arduino.h>`, автопрототипы функций верхнего
+уровня после блока include. Тулчейн/библиотеки ищутся в `%LOCALAPPDATA%\Arduino15`
+и `Documents\Arduino\libraries` (Ethernet 2.x, Arduino-LiquidCrystal-I2C).
 Библиотека Ethernet — версия 2.0.2.
 
 Заливают прошивку из Arduino IDE **на другом ПК** — там `lcd.begin()` без
-аргументов компилируется и работает. Локальная LiquidCrystal_I2C (1.1.2) такой
-сигнатуры не имеет, поэтому `sed` выше подменяет вызов только во временной
-копии. В самом скетче `lcd.begin()` не менять.
+аргументов компилируется и работает (библиотека LiquidCrystal_I2C новее
+локальной 1.1.2). В самом скетче `lcd.begin()` не менять.
 
 ## Железо / ограничения
 - Реле активные LOW; пины Ethernet-шилда (D4, D10, D50–53) не трогать
