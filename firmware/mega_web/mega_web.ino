@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 8.1 (31.12.2026)
+    * Версия: 8.2 (31.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -53,7 +53,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "8.1";
+    const char FW_VERSION[] = "8.2";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -1031,8 +1031,8 @@
                 ".band span{display:block;margin-top:3px;font-size:12px;font-weight:700;color:#9fb0c0}"
                 ".band.on{background:#0f3b2b;border-color:#1f8a62;color:#7ef0bd}"
                 ".band.on span{color:#7ef0bd}"
-                ".band.peer{background:#102335;border-color:#285a85;color:#8ccaff}"
-                ".band.peer span{color:#8ccaff}"
+                ".band.peer{background:#3a1015;border-color:#b4232d;color:#ffb3b8}"
+                ".band.peer span{color:#ffb3b8}"
                 ".band.req{background:#241b0a;border-color:#a06a14;color:#ffd08a}"
                 ".band.req span{color:#ffd08a}"
                 ".band.conflict{background:#3a1015;border-color:#8a2a32;color:#ffb3b8}"
@@ -1053,7 +1053,9 @@
                 ".portbtn.conflict .pstate{color:#ffb3b8}"
                 ".portbtn:disabled{opacity:.55;cursor:not-allowed}"
                 ".portbtn.locked{opacity:.45}"
-                ".pgroup{font-size:11px;font-weight:700;color:#ffd08a}"
+                ".pmb{font-size:10px;font-weight:800;letter-spacing:.06em;color:#ffd08a;"
+                "border:1px solid #8a5a12;border-radius:6px;padding:1px 5px;"
+                "margin-left:6px;background:#2e2108}"
                 ".peerpanel{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;"
                 "padding:14px 18px;border-radius:14px;border:1px solid #33414f;"
                 "background:#182029;margin-top:18px}"
@@ -1185,7 +1187,7 @@
         c.print(F("</b><span>"));
         if (conf) c.print(F("КОНФЛИКТ"));
         else if (ours) c.print(F("МЫ"));
-        else if (peer) c.print(F("2 МЕСТО"));
+        else if (peer) c.print(F("⛔ 2 МЕСТО"));
         else if (req) c.print(F("ЗАПРОШЕН"));
         else c.print(F("СВОБОДЕН"));
         c.print(F("</span></div>"));
@@ -1218,15 +1220,11 @@
           c.print(buf);
           c.print(F("<span class=pnum>P"));
           c.print(p + 1);
+          if (mbg >= 0) c.print(F("<span class=pmb>MULTIBAND</span>"));
           c.print(F("</span><span class=pname>"));
           if (labels[showBand][p][0]) c.print(labels[showBand][p]);
           else { c.print(F("ПОРТ ")); c.print(p + 1); }
           c.print(F("</span>"));
-          if (mbg >= 0) {
-            c.print(F("<span class=pgroup>ГРУППА "));
-            c.print(mbg);
-            c.print(F("</span>"));
-          }
           c.print(F("<span class=pstate>"));
           if (grpConf) c.print(F("КОНФЛИКТ"));
           else if (act) c.print(F("✓ ПОДКЛЮЧЕНА"));
@@ -1430,58 +1428,95 @@
       c.print(F("<!DOCTYPE html><html><head><meta charset=utf-8>"
                 "<meta name=viewport content='width=device-width'>"
                 "<title>Настройки</title><style>"
-                "body{font-family:sans-serif;background:#222;color:#eee;"
-                "text-align:center;margin:10px}"
-                "input{background:#333;color:#eee;border:1px solid #555;"
-                "padding:6px;font-size:15px;text-align:center}"
-                "button{border:0;border-radius:8px;padding:8px 14px;cursor:pointer;"
-                "font-size:15px;background:#666;color:#fff}"
-                "form{margin:10px}pre{color:#8f8}a{color:#8af}.note{color:#aa8}"
-                "#lost{display:none;position:fixed;top:0;left:0;right:0;"
-                "background:#c00;color:#fff;font-size:18px;font-weight:700;"
-                "padding:10px;z-index:9}"
-                ".menu{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;"
-                "margin-bottom:12px;border-bottom:1px solid #444;padding-bottom:8px}"
-                ".menu a{color:#8af;text-decoration:none;font-size:15px;"
-                "padding:5px 10px;border-radius:7px}"
-                ".menu a.cur{background:#3a5;color:#fff}"
-                "</style></head><body><div id=lost>НЕТ СВЯЗИ С УСТРОЙСТВОМ</div>"));
+                "*{box-sizing:border-box}html{background:#0e1318}"
+                "body{margin:0;background:#0e1318;color:#f1f5f9;"
+                "font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;"
+                "font-size:16px;line-height:1.35}"
+                ".wrap{max-width:860px;margin:0 auto;padding:14px 18px 30px}"
+                ".menu{display:flex;gap:8px;flex-wrap:wrap;padding-bottom:14px;"
+                "border-bottom:1px solid #33414f;margin-bottom:16px}"
+                ".menu a{color:#b9d7ff;text-decoration:none;font-size:14px;"
+                "padding:7px 12px;border-radius:8px;background:#182029;"
+                "border:1px solid #33414f}"
+                ".menu a:hover{background:#22303d}"
+                ".menu a.cur{background:#1f8a62;border-color:#1f8a62;color:#fff}"
+                ".sec{margin-top:18px}"
+                ".sec-k{display:flex;justify-content:space-between;align-items:baseline;"
+                "gap:10px;margin-bottom:8px}"
+                ".sec-k b{font-size:14px;letter-spacing:.08em;text-transform:uppercase;"
+                "color:#9fb0c0}"
+                ".sec-k span{font-size:13px;color:#9fb0c0}"
+                ".card{background:#182029;border:1px solid #33414f;border-radius:14px;"
+                "padding:14px 16px;margin-bottom:10px}"
+                ".row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}"
+                ".lbl{font-size:14px;color:#9fb0c0;font-weight:700;min-width:120px}"
+                "input{background:#0e1318;color:#f1f5f9;border:1px solid #3b4754;"
+                "border-radius:8px;padding:7px 6px;font-size:15px;width:46px;"
+                "text-align:center}"
+                "input[type=checkbox]{width:auto;transform:scale(1.3)}"
+                "button{border:1px solid #3b4754;border-radius:8px;padding:8px 14px;"
+                "cursor:pointer;font-size:14px;font-weight:700;background:#22303d;"
+                "color:#f1f5f9;margin:2px}"
+                "button:hover{background:#2c3e4f}"
+                "button.primary{background:#1f8a62;border-color:#1f8a62}"
+                "button.danger{background:#4a1218;border-color:#b4232d}"
+                ".note{color:#9fb0c0;font-size:13px;margin-top:6px}"
+                ".warnline{color:#ff9aa2;font-weight:700;margin-top:8px}"
+                "pre{margin:8px 0 0;font-size:13px;font-family:ui-monospace,Consolas,monospace}"
+                "#lost{display:none;position:fixed;top:0;left:0;right:0;background:#b4232d;"
+                "color:#fff;font-size:17px;font-weight:800;padding:10px;"
+                "text-align:center;z-index:20}"
+                "body.dead .wrap{opacity:.35;pointer-events:none}"
+                "</style></head><body><div id=lost>НЕТ СВЯЗИ С УСТРОЙСТВОМ</div>"
+                "<div class=wrap>"));
       sendMenu(c, MN_SET);
-      c.print(F("<h3>НАСТРОЙКИ СЕТИ</h3>"));
+      c.print(F("<section class=sec style='margin-top:0'><div class=sec-k>"
+                "<b>Сеть</b><span>IP / пир / DXLog</span></div>"));
 
       char buf[96];
       IPAddress lip = Ethernet.localIP();
-      snprintf(buf, sizeof(buf), "<div>Текущий IP: <b>%u.%u.%u.%u</b> | v%s</div>",
+      snprintf(buf, sizeof(buf),
+              "<div class=card><div class=row><span class=lbl>Текущий IP</span>"
+              "<b>%u.%u.%u.%u</b><span class=note>прошивка v%s</span></div>",
               lip[0], lip[1], lip[2], lip[3], FW_VERSION);
       c.print(buf);
       if (effectiveIP() == peerIP)
-        c.print(F("<div style='color:#f66;font-weight:700'>ВНИМАНИЕ: наш IP совпадает с IP пира — конфликты не арбитруются!</div>"));
+        c.print(F("<div class=warnline>ВНИМАНИЕ: наш IP совпадает с IP пира — конфликты не арбитруются!</div>"));
+      c.print(F("</div>"));
 
-      c.print(F("<form action='/setip'>Наш IP: "));
+      c.print(F("<div class=card><form action='/setip'><div class=row>"
+                "<span class=lbl>Наш IP</span>"));
       ipInputs(c, "a", myIP);
-      c.print(F(" <button>Сохранить</button></form>"
-                "<div class=note>Наш IP применится после перезагрузки</div>"
-                "<form action='/setpeer'>IP второго CPU: "));
+      c.print(F("<button class=primary>Сохранить</button></div></form>"
+                "<div class=note>Наш IP применится после перезагрузки</div></div>"
+                "<div class=card><form action='/setpeer'><div class=row>"
+                "<span class=lbl>IP второго CPU</span>"));
       ipInputs(c, "a", peerIP);
-      c.print(F(" <button>Сохранить</button></form>"
-                "<form action='/setcat'>CAT IP (DXLog): "));
+      c.print(F("<button class=primary>Сохранить</button></div></form></div>"
+                "<div class=card><form action='/setcat'><div class=row>"
+                "<span class=lbl>CAT IP (DXLog)</span>"));
       ipInputs(c, "a", catIP);
-      c.print(F(" <button>Сохранить</button></form>"
-                "<div class=note>0.0.0.0 = auto-lock первого DXLog; для двух ПК лучше задать CAT IP явно</div>"
-                "<form action='/setgone'><label>"
+      c.print(F("<button class=primary>Сохранить</button></div></form>"
+                "<div class=note>0.0.0.0 = auto-lock первого DXLog; для двух ПК "
+                "лучше задать CAT IP явно</div></div></section>"
+
+                "<section class=sec><div class=sec-k><b>Вторая станция</b></div>"
+                "<div class=card><form action='/setgone'><div class=row><label>"
                 "<input type=checkbox name=on value=1"));
       if (peerGone) c.print(F(" checked"));
       c.print(F("> второй CPU выключен физически (снять блокировку диапазона)"
-                "</label> <button>Сохранить</button></form>"
-                "<button onclick=\"testP()\">Тест связи с пиром</button>"
-                "<pre id=tr></pre>"
-                "<button onclick=\"if(confirm('Перезагрузить устройство?'))fetch('/reboot')\">Reboot</button>"
+                "</label><button class=primary>Сохранить</button></div></form>"
+                "<div class=row><button onclick=\"testP()\">Тест связи с пиром</button></div>"
+                "<pre id=tr></pre></div></section>"
+
+                "<section class=sec><div class=sec-k><b>Сервис</b></div>"
+                "<div class=card><div class=row>"
                 "<button onclick=\"location='/labels'\">НАЗВАНИЯ АНТЕНН</button>"
-                "<button onclick=\"location='/relaytest'\">ТЕСТ РЕЛЕ</button>"
                 "<button onclick=\"location='/mbcfg'\">МУЛЬТИБАНД</button>"
+                "<button onclick=\"location='/relaytest'\">ТЕСТ РЕЛЕ</button>"
                 "<button onclick=\"location='/debug'\">DEBUG LOG</button>"
-                "<div class=note>Состояние (обновляется каждые 2 с):</div>"
-                "<pre id=st style='text-align:left;font-size:12px;display:inline-block'></pre>"
+                "<button class=danger onclick=\"if(confirm('Перезагрузить устройство?'))fetch('/reboot')\">REBOOT</button>"
+                "</div></div></section></div>"
                 "<script>var BN=['160M','80M','40M','20M','15M','10M'];"
                 "function testP(){var el=document.getElementById('tr');"
                 "el.style.color='#8f8';el.textContent='Запрос...';"
@@ -1497,17 +1532,11 @@
                 ".catch(function(e){el.style.color='#d66';"
                 "el.textContent=(e=='HTTP 429')?'СЛИШКОМ ЧАСТО — подождите пару "
                 "секунд и нажмите ещё раз':'ОШИБКА: '+e;})}"
-                "function fmt(o){var s='';for(var k in o)s+=k+':  '+"
-                "JSON.stringify(o[k])+'\\n';return s}"
                 "function lost(x){document.getElementById('lost').style.display="
-                "x?'block':'none'}"
-                "function stPoll(){var el=document.getElementById('st');"
-                "fetch('/dstate').then(function(r){lost(0);return r.json()})"
-                ".then(function(j){el.style.color='#8f8';el.textContent='МЫ:\\n'+"
-                "fmt(j.us)+'ПИР:\\n'+(j.peer.ok===false?'OFFLINE':fmt(j.peer));})"
-                ".catch(function(){lost(1);el.style.color='#f66';"
-                "el.textContent='НЕТ СВЯЗИ С УСТРОЙСТВОМ'})}"
-                "setInterval(stPoll,2000);stPoll();"
+                "x?'block':'none';document.body.className=x?'dead':''}"
+                "function poll(){fetch('/api/state').then(function(r){"
+                "if(!r.ok)throw 0;lost(0)}).catch(function(){lost(1)})}"
+                "setInterval(poll,2500);poll();"
                 "</script></body></html>"));
     }
 
@@ -2010,17 +2039,18 @@
       sendMenu(c, MN_DBG);
       c.print(F("<h3>DEBUG LOG <span id=st></span></h3><div id=alive></div>"
                 "<table id=log></table>"
-                "<div class=lg>H=HTTP запрос(1-я буква пути,IP) h=ответ отправлен "
+                "<details class=lg><summary>расшифровка кодов</summary>"
+                "H=HTTP запрос(1-я буква пути,IP) h=ответ отправлен "
                 "(фоновые опросы страниц в лог не пишутся) "
                 "S=сокет убит(индекс,статус hex) N=сеть(0=netReset,1=begin,2=CAT-sock) "
                 "P=пир(диапазон,1=жив/0=lost) W=HW-диапазон R=реле(band,port) "
                 "T=тест p=UDP-отправка не удалась B=boot(1=холод) X=рестарт(этап) "
                 "J=JSON усечён C=CAT(band/7=auto-lock/8=снятие TX/9=TX,1=жив/0=lost) c=чужой UDP(октет IP) "
-                "M=мультибанд(группа,1=есть/0=удалена)</div>"
+                "M=мультибанд(группа,1=есть/0=удалена)</details>"
                 "<script>var T={'H':'HTTP req','h':'HTTP ok','S':'sock kill',"
                 "'N':'net','P':'peer','W':'HW band','R':'relay','T':'test',"
                 "'p':'UDP fail','B':'boot','X':'restart','C':'CAT','c':'CAT drop',"
-                "'M':'multiband'};"
+                "'M':'multiband','J':'JSON trunc'};"
                 "function poll(){fetch('/debuglog').then(function(r){"
                 "if(!r.ok)throw 'HTTP '+r.status;return r.json()})"
                 ".then(function(j){"
