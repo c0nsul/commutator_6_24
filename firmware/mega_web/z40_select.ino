@@ -82,6 +82,8 @@
       } else if (s != hwBand && millis() - hwSince >= HW_STABLE_MS) {
         hwBand = s;
         logEv('W', s, 0);
+        lcdDirty = true;   // при потере HW диапазон держит holdBand — без этого
+                           // флага syncRelays молчит и «HW» на LCD замирает
       }
       noteBandSource();       // holdBand обновляется здесь, а не в effBand()
     }

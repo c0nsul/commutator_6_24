@@ -440,7 +440,7 @@
                 "var b=N[j.band],ab=N[j.ab],bc=$('bandCard'),bs='',bw=0;"
                 "if(j.ab>=0){"
                 "if(j.band==j.ab&&j.port==j.ap){"
-                "if(j.hw)bs='HW BAND SIGNAL';"
+                "if(j.hw){if(j.ms){bs='конфликт: CAT '+N[j.cb]+' ≠ HW — работает HW';bw=1}else bs='HW BAND SIGNAL'}"
                 "else if(j.cb>=0)bs='по частоте из DXLog';"
                 "else{bs='нет сигнала диапазона — остаётся последний';bw=1}"
                 "}else if(j.band>=0){bs='запрошен '+b+(j.port>=0?' P'+(j.port+1):'');bw=1}"
