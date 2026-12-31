@@ -19,12 +19,35 @@
 "use strict";
 
 const dgram = require("dgram");
+const fs = require("fs");
+const path = require("path");
 const WebSocket = require("ws");
 
 // ------------------------- параметры -------------------------
+// Приоритет: --cli > tci2radioinfo.cfg (рядом с exe или скриптом) > умолчание.
+// В pkg-сборке __dirname указывает внутрь snapshot, поэтому для exe
+// берём каталог самого exe — cfg лежит рядом и правится блокнотом.
+function cfgFile() {
+  const dir = process.pkg ? path.dirname(process.execPath) : __dirname;
+  const out = {};
+  try {
+    const txt = fs.readFileSync(path.join(dir, "tci2radioinfo.cfg"), "utf8");
+    for (const line of txt.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t || t[0] === "#" || t[0] === ";") continue;
+      const eq = t.indexOf("=");
+      if (eq < 1) continue;
+      out[t.slice(0, eq).trim().toLowerCase()] = t.slice(eq + 1).trim();
+    }
+  } catch (e) { /* нет cfg — работаем на умолчаниях/CLI */ }
+  return out;
+}
+const FILE = cfgFile();
+
 function arg(name, def) {
   const i = process.argv.indexOf("--" + name);
-  return (i >= 0 && i + 1 < process.argv.length) ? process.argv[i + 1] : def;
+  if (i >= 0 && i + 1 < process.argv.length) return process.argv[i + 1];
+  return (name in FILE) ? FILE[name] : def;
 }
 const CFG = {
   host:    arg("host", "127.0.0.1"),

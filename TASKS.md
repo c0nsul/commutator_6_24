@@ -1,3 +1,18 @@
+# TASKS: tools/tci2radioinfo  мост TCIRadioInfo + exe-сборка (31.12.2026)
+
+Лог TCI от пользователя подтвердил: Thetis шлёт trx:0,true/false исправно,
+DXLog его в RadioInfo не транслирует (особенность N1MM)  TX в Thetis невидим.
+Решение LAN-only: node-мост tci2radioinfo  TCI/WebSocket  UDP RadioInfo
+unicast на обе платы (зависимости от broadcast/WiFi нет), edge-слот на фронте
+TX + heartbeat 1с, переподключение 2с. Selftest 9/9 PASS. Упаковка в один
+exe (pkg node18-win-x64, 36МБ) + tci2radioinfo.cfg рядом  запуск двойным
+кликом или автозагрузкой, node на машине у трансивера не нужен. devfake.js 
+стенд Thetis для проверки без радио. Smoke-test exe против стенда пройден.
+ОБЯЗАТЕЛЬНО при внедрении: выключить UDP broadcast DXLog на платы  иначе
+его вечное IsTransmitting=false будет хлопать защёлкой вместе с нашим true.
+
+---
+
 # TASKS: mega_web v8.8 — видимость значения IsTransmitting (31.12.2026)
 
 Симптом от пользователя: на /cattest TX-защёлка взведена и залипла, пакеты
