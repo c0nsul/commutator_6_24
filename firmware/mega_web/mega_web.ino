@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 7.6 (31.12.2026)
+    * Версия: 7.7 (31.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -34,6 +34,7 @@
     *      W5100 не видит кабель: знаем только, слышим ли вторую плату.
     *   9. /relaytest — тест 24 реле: кнопки ON/OFF + прогон; штатная логика
     *      отключена (testMode) на 5 мин / до ЗАВЕРШИТЬ / ухода со страницы.
+    *      Вход только ручной кнопкой; при TX вход и переключения запрещены.
     *
     * Плата:     Arduino Mega 2560 + W5100 Ethernet Shield (обе платы: hs=1)
     *            SnSR-операции в w5100.h общие для всего семейства W5x00.
@@ -48,7 +49,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "7.6";
+    const char FW_VERSION[] = "7.7";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -185,6 +186,7 @@
     bool          catActive  = false;
     bool          txHold     = false;   // TX: управление коммутацией запрещено,
     unsigned long lastCatRx  = 0;       // реле держат текущее состояние до RX
+                                        // (потеря CAT после TX его не снимает)
     uint8_t       catDrops   = 0;       // пакеты не с catIP (диагностика)
     IPAddress     catIP;                // фильтр источника; 0.0.0.0 = любой
     IPAddress     catLastFrom;          // откуда пришёл последний пакет
@@ -528,6 +530,7 @@
       if (rb >= 0) digitalWrite(relayPin(rb, rp), LOW);
       driveBandOut(rb);                          // внешний сигнал диапазона
       appliedBand = rb; appliedPort = rp;
+      peerTxNow = true;
       logEv('R', rb, rp);
       lcdDirty = true;
       stateVer++;
@@ -822,6 +825,9 @@
                 ".busy{background:#a33;color:#fff}"
                 // TX-заморозка: класс tx на body ставит скрипт, без reload
                 "#txw{display:none}body.tx #txw{display:block}"
+                "#txcat{display:none}#txcat button{margin-top:8px;padding:8px 12px;"
+                "border:0;border-radius:8px;background:#eee;color:#a33;"
+                "font-weight:700;cursor:pointer}"
                 "body.tx .sq{background:#555;color:#ccc;opacity:.5}"
                 "body.tx .port{opacity:.55;pointer-events:none}"
                 // Статус-плитки и сводка мультибанд-групп
@@ -913,7 +919,10 @@
       // Место под варнинг: конфликт = HW-команда на занятый диапазон
       bool conflict = bandConflict();
       if (conflict) c.print(F("<div class=warn>ДИАПАЗОН ЗАНЯТ!!!!!</div>"));
-      c.print(F("<div class=warn id=txw>TX — КОММУТАЦИЯ ЗАМОРОЖЕНА</div>"));
+      c.print(F("<div class=warn id=txw>TX — КОММУТАЦИЯ ЗАМОРОЖЕНА</div>"
+                "<div class=warn id=txcat>СВЯЗЬ С DXLog ПОТЕРЯНА ВО ВРЕМЯ ПЕРЕДАЧИ<br>"
+                "Коммутация остаётся заблокированной до подтверждения приёма.<br>"
+                "<button type=button onclick='txc()'>НЕТ ПЕРЕДАЧИ — СНЯТЬ БЛОКИРОВКУ</button></div>"));
       if (mbYield()) c.print(F("<div class=warn>АНТЕННА ЗАНЯТА ВТОРОЙ СТАНЦИЕЙ</div>"));
 
       // Диапазоны — цветные квадраты (индикаторы, выбор только аппаратно)
@@ -1017,9 +1026,10 @@
                 "function T(i,c,v,s){var t=$(i);t.className='tile '+c;"
                 "t.children[1].textContent=v;t.children[2].textContent=s}"
                 "function U(j){document.body.classList.toggle('tx',!!j.txh);"
-                // без CAT состояние TX неизвестно — «—», а не RX
-                "if(!j.ca)T('trx','','—','нет данных от DXLog');"
-                "else if(j.txh)T('trx','r','TX','передача — переключение заблокировано');"
+                "$('txcat').style.display=(j.txh&&!j.ca)?'block':'none';"
+                // TX важнее потери CAT: последняя передача держит блокировку
+                "if(j.txh)T('trx','r','TX',j.ca?'передача — переключение заблокировано':'последнее состояние — передача, CAT потерян');"
+                "else if(!j.ca)T('trx','','—','нет данных от DXLog');"
                 "else T('trx','g','RX','приём — можно переключать');"
                 "var f=j.cf?(j.cf/1e6).toFixed(5):'';"
                 "T('frq','',f?f.slice(0,-2)+'.'+f.slice(-2):'—',f?'МГц':'нет данных от DXLog');"
@@ -1039,10 +1049,13 @@
                 "function P(){var a=new AbortController(),"
                 "t=setTimeout(function(){a.abort()},3000);"
                 "fetch('/api/state',{signal:a.signal}).then(function(r){"
-                "lost(0);return r.ok?r.json():0})"
+                "if(!r.ok)return 0;lost(0);return r.json()})"
                 ".then(function(j){if(j){if(j.ver!=S)location.reload();else U(j)}})"
                 ".catch(function(){lost(1)})"
                 ".then(function(){clearTimeout(t);setTimeout(P,1000)})}"
+                "function txc(){if(confirm('Перед снятием блокировки убедитесь, что трансивер НЕ передаёт. Снять блокировку?'))"
+                "fetch('/txclear').then(function(r){if(!r.ok)alert('Не удалось снять блокировку')})"
+                ".catch(function(){alert('Нет связи с устройством')})}"
                 "U(I);setTimeout(P,1000);"
                 "function edL(b,p,cur){var t=prompt('LABEL порта (лат., до 15):',cur);"
                 "if(t!==null){fetch('/label?b='+b+'&p='+p+'&t='+"
@@ -1185,6 +1198,7 @@
         lastPeerRx = millis();
         if (!peerAlive || peerGone) {         // пир вернулся — ручной съём
           peerAlive = true;                   // блокировки больше не актуален
+          if (peerGone) EEPROM.update(EE_GONE, 0);
           peerGone = false;
           logEv('P', b, 1);
           stateVer++;
@@ -1284,7 +1298,7 @@
     void pollCat() {
       catReceive();
       if (catActive && millis() - lastCatRx > CAT_TIMEOUT) {
-        catActive = false; catBand = -1; catFreqHz = 0; txHold = false;
+        catActive = false; catBand = -1; catFreqHz = 0;
         logEv('C', 0, 0);
         stateVer++; lcdDirty = true;
       }
@@ -1358,10 +1372,11 @@
           }
           c.print(F("</div>"));
         }
-        snprintf(buf, sizeof(buf),
-                "<button onclick=\"save(%u)\">Сохранить</button>"
-                "<button onclick=\"del(%u)\">Удалить</button></div>", g, g);
-        c.print(buf);
+        c.print(F("<button onclick=\"save("));
+        c.print(g);
+        c.print(F(")\">Сохранить</button><button onclick=\"del("));
+        c.print(g);
+        c.print(F(")\">Удалить</button></div>"));
       }
       c.print(F("<div class=note><a href='/'>← На главную</a> · "
                 "<a href='/settings'>Настройки</a></div>"
@@ -1376,12 +1391,14 @@
     // ------------------------- ТЕСТ РЕЛЕ (/relaytest) -------------------------
 
     void enterTest() {
+      if (testMode) { testModeUntil = millis() + TEST_MODE_MS; return; }
       testMode = true;
       logEv('T', 1, 0);
       testModeUntil = millis() + TEST_MODE_MS;
       allRelaysOff();                  // предсказуемое состояние — всё выключено
       appliedBand = -1;                // иначе главная врёт: рисует «on» на
       appliedPort = -1;                // физически выключенном порту
+      peerTxNow = true;
       stateVer++;
       lcdDirty = true;
     }
@@ -1405,6 +1422,7 @@
                 "button.rel.on{background:#2a5;color:#fff}"
                 ".ctl{margin:14px 0}button.big{padding:9px 16px;font-size:15px;border:0;"
                 "border-radius:8px;cursor:pointer;background:#666;color:#fff;margin:0 5px}"
+                "button:disabled{opacity:.35;cursor:not-allowed}#start{background:#a63}"
                 "#msg{color:#8f8;min-height:18px}a{color:#8af}.note{color:#aa8;font-size:13px}"
                 ".menu{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;"
                 "margin-bottom:12px;border-bottom:1px solid #444;padding-bottom:8px}"
@@ -1414,53 +1432,78 @@
                 "</style></head><body>"));
       sendMenu(c, MN_TST);
       c.print(F("<h3>ТЕСТ РЕЛЕ</h3>"
-                "<div class=note>Штатная логика отключена на 5 мин. "
+                "<div class=note>Режим включается только кнопкой и с подтверждением. "
+                "Штатная логика отключается на 5 мин. При передаче (TX) вход и "
+                "переключения запрещены.<br>"
                 "Клик — ВКЛ/ВЫКЛ и залипает (зелёный = ON, проверяйте линию). "
                 "ПРОГОН — бегущий щелчок по всем 32; &#9654; — по строке.</div>"
-                "<div class=ctl><button class=big onclick='swp()'>ПРОГОН</button>"
-                "<button class=big onclick='off24()'>ВСЕ OFF</button>"
-                "<button class=big onclick='quit()'>ЗАВЕРШИТЬ</button></div>"
+                "<div class=ctl><button class=big id=start onclick='startT()'>ВКЛЮЧИТЬ ТЕСТ</button>"
+                "<button class='big tctl' disabled onclick='swp()'>ПРОГОН</button>"
+                "<button class='big tctl' disabled onclick='off24()'>ВСЕ OFF</button>"
+                "<button class='big tctl' disabled onclick='quit()'>ЗАВЕРШИТЬ</button></div>"
                 "<div id=grid></div><div id=msg></div>"
                 "<script>"
                 "var BN=['160M','80M','40M','20M','15M','10M','BANK'],B=[],"
                 "g=document.getElementById('grid'),"
-                "m=document.getElementById('msg'),busy=0;"
+                "m=document.getElementById('msg'),busy=0,tm=0,own=0;"
                 "for(var b=0;b<7;b++){var n=b<6?4:8,r=document.createElement('div');"
                 "r.className='row';"
                 "r.innerHTML='<div class=bn>'+BN[b]+'</div>';"
                 "for(var p=0;p<n;p++){(function(i){var t=document.createElement('button');"
-                "t.className='rel';t.innerHTML=nm(i)+'<br>#'+(i+1);"
+                "t.className='rel';t.disabled=true;t.innerHTML=nm(i)+'<br>#'+(i+1);"
                 "t.onclick=function(){tgl(i)};B.push(t);r.appendChild(t)})(b<6?b*4+p:24+p)}"
-                "var sw=document.createElement('button');sw.className='rel';"
+                "var sw=document.createElement('button');sw.className='rel';sw.disabled=true;"
                 "sw.innerHTML='&#9654;';sw.onclick=(function(s,c){"
                 "return function(){swpR(s,c)}})(b<6?b*4:24,n);"
                 "r.appendChild(sw);g.appendChild(r)}"
                 "function nm(i){return i<24?'P'+(i%4+1):'B'+(i-23)}"
                 "function pt(i,o){B[i].className='rel'+(o?' on':'');"
                 "B[i].innerHTML=nm(i)+'<br>'+(o?'ON #':'#')+(i+1);}"
+                "function ctl(x){var q=document.querySelectorAll('.rel,.tctl');"
+                "for(var i=0;i<q.length;i++)q[i].disabled=!x;"
+                "document.getElementById('start').style.display=x?'none':'';"
+                "if(!x)m.textContent='режим теста выключен';}"
                 "function st(){fetch('/trelstate').then(function(r){return r.json()})"
-                ".then(function(j){if(j.ok){var q=parseInt(j.m,16);"
-                "for(var i=0;i<32;i++)pt(i,(q>>i)&1)}})}"
-                "function tgl(i){fetch('/trel?i='+i).then(function(r){return r.json()})"
-                ".then(function(j){j.ok?pt(i,j.on):m.textContent='не в тесте'})"
+                ".then(function(j){if(j.ok){tm=!!j.t;if(!tm)own=0;"
+                "var q=parseInt(j.m,16);"
+                "for(var i=0;i<32;i++)pt(i,(q>>i)&1);ctl(tm)}})"
                 ".catch(function(){m.textContent='ERR — сервер молчит'})}"
-                "function off24(){fetch('/trelall').then(function(r){"
-                "if(r.ok)st();else m.textContent=r.status==429?"
-                "'слишком часто, подождите':'HTTP '+r.status})"
+                "function tgl(i){if(!tm)return;"
+                "fetch('/trel?i='+i).then(function(r){return r.json()})"
+                ".then(function(j){if(j.ok)pt(i,j.on);"
+                "else if(j.err=='tx')m.textContent='TX — переключение заморожено до RX';"
+                "else m.textContent='не в тесте'})"
                 ".catch(function(){m.textContent='ERR — сервер молчит'})}"
-                "function swpR(s,c){if(busy)return;busy=1;"
+                "function off24(){if(!tm)return;fetch('/trelall')"
+                ".then(function(r){return r.json()})"
+                ".then(function(j){if(j.ok)st();"
+                "else if(j.err=='tx')m.textContent='TX — переключение заморожено до RX';"
+                "else m.textContent='не в тесте'})"
+                ".catch(function(){m.textContent='ERR — сервер молчит'})}"
+                "function swpR(s,c){if(busy||!tm)return;busy=1;"
                 "m.textContent='прогон...';var i=0,e=0;(function nx(){"
                 "if(i>=c){busy=0;m.textContent=e?('готово, сбоев '+e):'готово';return}"
-                "fetch('/trel?i='+(s+i)+'&v=1').then(function(r){if(!r.ok)e++;"
-                "setTimeout(function(){fetch('/trel?i='+(s+i)+'&v=0')"
-                ".then(function(){i++;setTimeout(nx,200)})"
+                "fetch('/trel?i='+(s+i)+'&v=1').then(function(r){return r.json()})"
+                ".then(function(j){if(j.err=='tx'){busy=0;"
+                "m.textContent='TX — прогон остановлен до RX (проверьте ON)';st();return}"
+                "if(!j.ok)e++;setTimeout(function(){fetch('/trel?i='+(s+i)+'&v=0')"
+                ".then(function(r){return r.json()})"
+                ".then(function(k){if(k.err=='tx'){busy=0;"
+                "m.textContent='TX — прогон остановлен до RX (проверьте ON)';st();return}"
+                "if(!k.ok)e++;i++;setTimeout(nx,200)})"
                 ".catch(function(){e++;i++;setTimeout(nx,200)})},700)})"
                 ".catch(function(){e++;i++;setTimeout(nx,200)})})()}"
                 "function swp(){swpR(0,32)}"
+                "function startT(){if(!confirm('ВНИМАНИЕ! Ручной тест отключает штатную логику и может разомкнуть антенну. Трансивер точно не передаёт?'))return;"
+                "fetch('/tmode?on=1').then(function(r){return r.json()})"
+                ".then(function(j){if(j.ok&&j.t){own=1;st()}"
+                "else if(j.err=='tx')m.textContent='TX — вход в тест запрещён до RX';"
+                "else m.textContent='не удалось включить тест'})"
+                ".catch(function(){m.textContent='ERR — сервер молчит'})}"
                 "function quit(){fetch('/tmode?on=0').then(function(){location='/settings'})}"
                 "window.addEventListener('pagehide',function(){"
-                "fetch('/tmode?on=0',{keepalive:true}).catch(function(){})});"
-                "fetch('/tmode?on=1').then(function(){st()});"
+                "if(own)fetch('/tmode?on=0',{keepalive:true}).catch(function(){})});"
+                "st();"
                 "</script></body></html>"));
     }
 
@@ -1501,7 +1544,7 @@
                 "S=сокет убит(индекс,статус hex) N=сеть(0=netReset,1=begin,2=CAT-sock) "
                 "P=пир(диапазон,1=жив/0=lost) W=HW-диапазон R=реле(band,port) "
                 "T=тест p=UDP-отправка не удалась B=boot(1=холод) X=рестарт(этап) "
-                "C=CAT(band/9=TX,1=жив/0=lost) c=чужой UDP(октет IP) "
+                "C=CAT(band/8=ручное снятие TX/9=TX,1=жив/0=lost) c=чужой UDP(октет IP) "
                 "M=мультибанд(группа,1=есть/0=удалена)</div>"
                 "<script>var T={'H':'HTTP req','h':'HTTP ok','S':'sock kill',"
                 "'N':'net','P':'peer','W':'HW band','R':'relay','T':'test',"
@@ -1621,11 +1664,14 @@
                 "односторонняя связь.</td></tr>"
                 "<tr><td class=g>плитки</td><td><b>Трансивер</b>: зелёный RX — "
                 "коммутировать можно, красный TX — заморозка, «—» — DXLog молчит. "
-                "<b>Частота</b> из DXLog. <b>Диапазон</b> и откуда он взят; "
+                "После потери CAT во время TX красный TX остаётся до подтверждения "
+                "приёма. <b>Частота</b> из DXLog. <b>Диапазон</b> и откуда он взят; "
                 "«ДЕРЖИМ» — сигнал пропал, остаётся последний. <b>CAT</b> — связь "
                 "с DXLog. Обновляются раз в секунду без перезагрузки.</td></tr>"
                 "<tr><td class=g>баннеры</td><td><b>ДИАПАЗОН ЗАНЯТ!!!!!</b> — "
                 "конфликт; <b>TX — КОММУТАЦИЯ ЗАМОРОЖЕНА</b> — передача; "
+                "<b>СВЯЗЬ С DXLog ПОТЕРЯНА ВО ВРЕМЯ ПЕРЕДАЧИ</b> — блокировка "
+                "остаётся до RX или кнопки подтверждения; "
                 "<b>НЕТ СВЯЗИ С УСТРОЙСТВОМ</b> — браузер потерял связь "
                 "(нет ответа 3 с, кнопки гаснут).</td></tr>"
                 "<tr><td class=g>&#9998;</td><td><b>править</b> под портом — лейбл "
@@ -1789,6 +1835,14 @@
         if (!rateOk(rip, RL_C_PAGE, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
         return sendHelpPage(c);
       }
+      if (strcmp(path, "/txclear") == 0) {
+        if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
+        if (!txHold || catActive) return sendJson(c, "409 Conflict", "{\"ok\":false}");
+        txHold = false;
+        logEv('C', 8, 0);
+        lcdDirty = true;
+        return sendJson(c, "200 OK", "{\"ok\":true}");
+      }
       if (strcmp(path, "/relaytest") == 0) {
         if (!rateOk(rip, RL_C_PAGE, RL_PAGE_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
         return sendRelayTestPage(c);
@@ -1797,6 +1851,7 @@
         if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
         int on = getParamInt(path, "on", -1);
         if (on != 0 && on != 1) return sendJson(c, "200 OK", "{\"ok\":false}");
+        if (on && txHold) return sendJson(c, "423 Locked", "{\"ok\":false,\"err\":\"tx\"}");
         if (on) enterTest(); else exitTest();
         snprintf(buf, sizeof(buf), "{\"ok\":true,\"t\":%d}", testMode ? 1 : 0);
         return sendJson(c, "200 OK", buf);
@@ -1809,6 +1864,7 @@
         int v = getParamInt(path, "v", -1);
         if (v < -1 || v > 1)
           return sendJson(c, "200 OK", "{\"ok\":false}");
+        if (txHold) return sendJson(c, "423 Locked", "{\"ok\":false,\"err\":\"tx\"}");
         uint8_t pin = (i < 24) ? (uint8_t)(RELAY_FIRST + i)
                               : BANK_MAP[i - 24];  // 1–24: D22+i; 25–32: A0–A7
         // Уровни разные: антенные реле — LOW-активные, BANK — HIGH-активные
@@ -1824,6 +1880,7 @@
       if (strcmp(path, "/trelall") == 0) {
         if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
         if (!testMode) return sendJson(c, "200 OK", "{\"ok\":false}");
+        if (txHold) return sendJson(c, "423 Locked", "{\"ok\":false,\"err\":\"tx\"}");
         allRelaysOff();
         testModeUntil = millis() + TEST_MODE_MS;
         return sendJson(c, "200 OK", "{\"ok\":true}");
@@ -1988,7 +2045,7 @@
         }
       } else {
         // Нет ни HW, ни CAT: строка 1 = причина, строка 2 = IP.
-        // TX здесь — глифом-замком (txHold живёт только при живом CAT).
+        // Замок остаётся, если TX был подтверждён до потери CAT.
         IPAddress lip = Ethernet.localIP();
         if (catActive) snprintf(l1, sizeof(l1), "NO BAND v%s", FW_VERSION);
         else           snprintf(l1, sizeof(l1), "NOBAND NOCAT");
