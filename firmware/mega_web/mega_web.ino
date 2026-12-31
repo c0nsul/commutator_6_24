@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 7.5 (31.12.2026)
+    * Версия: 7.6 (31.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -9,7 +9,8 @@
     *   1. Веб-сервер :80 — адаптивная страница (телефон/монитор): шапка
     *      с IP+версией+текущим диапазоном, строка «2 место» (band+port пира),
     *      6 цветных квадратов-диапазонов, один ряд из 4 портов на активном
-    *      диапазоне, лейблы портов (EEPROM)
+    *      диапазоне, лейблы портов (EEPROM), плитки TX/RX, частоты,
+    *      диапазона и CAT (обновляются раз в 1 с без перезагрузки)
     *   2. Диапазон: ТОЛЬКО входы A8–A13 (PC817, акт. LOW) — у нас нет
     *      аппаратных средств смены диапазона, его задаёт контроллер 6×2.
     *      Веб-выбор диапазона (webBand) ЗАКОММЕНТИРОВАН. Порт выбирается
@@ -47,7 +48,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "7.5";
+    const char FW_VERSION[] = "7.6";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -819,7 +820,22 @@
                 ".off{background:#555;color:#ccc}"
                 ".on{background:#28a428;color:#fff}"
                 ".busy{background:#a33;color:#fff}"
-                ".sq.dis{background:#555;color:#ccc;opacity:.5}"   // TX-заморозка
+                // TX-заморозка: класс tx на body ставит скрипт, без reload
+                "#txw{display:none}body.tx #txw{display:block}"
+                "body.tx .sq{background:#555;color:#ccc;opacity:.5}"
+                "body.tx .port{opacity:.55;pointer-events:none}"
+                // Статус-плитки и сводка мультибанд-групп
+                ".tiles{display:flex;gap:10px;flex-wrap:wrap;margin-top:20px}"
+                ".tile{flex:1 1 230px;padding:14px 10px;border-radius:12px;"
+                "text-align:center;background:#333}"
+                ".tile div{font-size:15px}"
+                ".tile .big{font-size:40px;font-weight:700;margin:6px 0}"
+                "#frq .big{font-family:monospace}"
+                ".tile.g{background:#1e7a1e}.tile.r{background:#c22}"
+                ".tile.y{background:#a66a00}"
+                ".mbs{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;"
+                "margin-top:16px}"
+                ".mbs div{padding:10px 14px;border-radius:8px;font-size:16px}"
                 ".ports{display:flex;gap:8px;flex-wrap:wrap}"
                 ".pwrap{flex:1 1 0;min-width:72px;text-align:center}"
                 ".port{width:100%;padding:18px 6px;border-radius:10px;font-size:18px;"
@@ -843,7 +859,8 @@
                 "#lost{display:none;position:fixed;top:0;left:0;right:0;"
                 "background:#c00;color:#fff;font-size:18px;font-weight:700;"
                 "padding:10px;text-align:center;z-index:9}"
-                "body.dead .bands,body.dead .ports{opacity:.35;pointer-events:none}"
+                "body.dead .bands,body.dead .ports,body.dead .tiles,body.dead .mbs"
+                "{opacity:.35;pointer-events:none}"
                 // ПК: «диапазон» по центру шапки, «2 место» ниже; мобильная — как была
                 "@media(min-width:700px){"
                 ".top{position:relative}"
@@ -869,7 +886,7 @@
       c.print(curBand >= 0 ? BAND_NAMES[curBand] : "—");
       c.print(F("</div></div>"));
 
-      // Вторая строка: состояние второй станции + HW + ссылка настроек
+      // Вторая строка: состояние второй станции
       c.print(F("<div class=peer>2 место: "));
       if (!peerAlive) {
         c.print(F("<b style='color:#d66'>OFFLINE</b>"));
@@ -891,28 +908,12 @@
       }
       if (peerAlive && !peerHearsUs)
         c.print(F(" <b style='color:#da6'>(нас не слышит)</b>"));
-      if (hwBand >= 0) c.print(F(" | диапазон: HW"));
-      else c.print(F(" | <b style='color:#da6'>нет HW-сигнала</b>"));
-      if (catActive) {
-        if (catFreqHz) {
-          snprintf(buf, sizeof(buf), " | %lu.%03lu MHz",
-                  (unsigned long)(catFreqHz / 1000000),
-                  (unsigned long)(catFreqHz % 1000000 / 1000));
-          c.print(buf);
-        }
-        if (catMismatch()) c.print(F(" <b style='color:#d66'>HW≠CAT!</b>"));
-        else if (hwBand < 0) c.print(F(" <b style='color:#6d6'>(DXLog)</b>"));
-        // Статус трансивера: зелёный RX = можно коммутировать, красный TX =
-        // полная заморозка (кнопки портов disabled, /set → 423)
-        c.print(txHold ? F(" <b style='color:#f44'>TX</b>")
-                      : F(" <b style='color:#4d4'>RX</b>"));
-      }
       c.print(F("</div>"));
 
       // Место под варнинг: конфликт = HW-команда на занятый диапазон
       bool conflict = bandConflict();
       if (conflict) c.print(F("<div class=warn>ДИАПАЗОН ЗАНЯТ!!!!!</div>"));
-      if (txHold) c.print(F("<div class=warn>TX — КОММУТАЦИЯ ЗАМОРОЖЕНА</div>"));
+      c.print(F("<div class=warn id=txw>TX — КОММУТАЦИЯ ЗАМОРОЖЕНА</div>"));
       if (mbYield()) c.print(F("<div class=warn>АНТЕННА ЗАНЯТА ВТОРОЙ СТАНЦИЕЙ</div>"));
 
       // Диапазоны — цветные квадраты (индикаторы, выбор только аппаратно)
@@ -920,8 +921,8 @@
       for (uint8_t ui = 0; ui < BAND_COUNT; ui++) {
         uint8_t b = BAND_UI_ORDER[ui];
         c.print(F("<div class='sq "));
-        c.print(txHold ? F("dis") : (b == peerBand && b != appliedBand) ? F("busy")
-                        : (b == curBand ? F("on") : F("off")));
+        c.print((b == peerBand && b != appliedBand) ? F("busy")
+                : (b == curBand ? F("on") : F("off")));
         c.print(F("'>"));
         c.print(BAND_NAMES[b]);
         c.print(F("</div>"));
@@ -942,7 +943,7 @@
           bool mbb = mbBlocked((uint8_t)curBand, p);        // занят пиром
           c.print(F("<div class=pwrap><button class='port "));
           c.print(act ? F("on") : (mbb ? F("busy") : F("off")));
-          if (conflict || txHold || mbb) {
+          if (conflict || mbb) {
             c.print(F(" dis' disabled>"));
           } else {
             snprintf(buf, sizeof(buf),
@@ -961,7 +962,7 @@
                   curBand, p, labels[curBand][p]);
           c.print(buf);
           if (mbg >= 0) {
-            snprintf(buf, sizeof(buf), "<div class=mbc>multiband G%d</div>", mbg);
+            snprintf(buf, sizeof(buf), "<div class=mbc>мультибанд, группа %d</div>", mbg);
             c.print(buf);
           }
           c.print(F("</div>"));
@@ -971,16 +972,78 @@
         c.print(F("<div class=lbl>Нет активного диапазона</div>"));
       }
 
-      // Перезагрузка только при смене ver — сырые поля (sk) меняются каждый опрос
+      // Плитки наполняет только скрипт (U): при загрузке и из каждого опроса
+      c.print(F("<div class=tiles>"
+                "<div class=tile id=trx><div>Трансивер</div><div class=big></div><div></div></div>"
+                "<div class=tile id=frq><div>Частота</div><div class=big></div><div></div></div>"
+                "<div class=tile id=src><div>Диапазон</div><div class=big></div><div></div></div>"
+                "<div class=tile id=cat><div>Связь с логом</div><div class=big></div><div></div></div>"
+                "</div>"));
+
+      // Сводка только настроенных мультибанд-групп (меняется редко → без live)
+      c.print(F("<div class=mbs>"));
+      uint8_t ours = mbHeld();
+      for (uint8_t g = 0; g < MB_GROUPS; g++) {
+        if (!mbMask[g]) continue;
+        bool mine = ours >> g & 1;
+        bool theirs = (peerHeld >> g & 1) && !(peerGone && !peerAlive);
+        snprintf(buf, sizeof(buf), "<div class=%s>Мультибанд-группа %u: ",
+                mine ? "on" : theirs ? "busy" : "off", g);
+        c.print(buf);
+        if (mine) {
+          snprintf(buf, sizeof(buf), "занята нами — %s, ", BAND_NAMES[appliedBand]);
+          c.print(buf);
+          if (labels[appliedBand][appliedPort][0]) c.print(labels[appliedBand][appliedPort]);
+          else { c.print('P'); c.print(appliedPort + 1); }
+        } else c.print(theirs ? F("занята второй станцией") : F("свободна"));
+        c.print(F("</div>"));
+      }
+      c.print(F("</div>"));
+
+      // Перезагрузка только при смене ver; TX, частота и источники — на месте
       snprintf(buf, sizeof(buf), "%u", stateVer);
       c.print(F("<script>var S="));
       c.print(buf);
-      c.print(F(";function lost(x){document.body.className=x?'dead':'';"
-                "document.getElementById('lost').style.display=x?'block':'none'}"
-                "setInterval(function(){fetch('/api/state').then(function(r){"
-                "lost(0);return r.ok?r.json():{ver:S}})"
-                ".then(function(j){if(j.ver!=S)location.reload()})"
-                ".catch(function(){lost(1)})},3000);"
+      c.print(F(",N=["));
+      for (uint8_t i = 0; i < BAND_COUNT; i++) {
+        snprintf(buf, sizeof(buf), "'%s',", BAND_NAMES[i]);
+        c.print(buf);
+      }
+      char state[300];
+      buildState(state, sizeof(state));
+      c.print(F("],I="));
+      c.print(state);
+      c.print(F(";function $(i){return document.getElementById(i)}"
+                "function T(i,c,v,s){var t=$(i);t.className='tile '+c;"
+                "t.children[1].textContent=v;t.children[2].textContent=s}"
+                "function U(j){document.body.classList.toggle('tx',!!j.txh);"
+                // без CAT состояние TX неизвестно — «—», а не RX
+                "if(!j.ca)T('trx','','—','нет данных от DXLog');"
+                "else if(j.txh)T('trx','r','TX','передача — переключение заблокировано');"
+                "else T('trx','g','RX','приём — можно переключать');"
+                "var f=j.cf?(j.cf/1e6).toFixed(5):'';"
+                "T('frq','',f?f.slice(0,-2)+'.'+f.slice(-2):'—',f?'МГц':'нет данных от DXLog');"
+                "var b=N[j.band];"
+                "if(j.band<0)T('src','','—','нет сигнала диапазона');"
+                "else if(j.hw)T('src','',b,'от контроллера');"
+                "else if(j.cb>=0)T('src','',b,'по частоте из DXLog');"
+                "else T('src','y','ДЕРЖИМ '+b,'нет сигнала диапазона — остаётся последний');"
+                "if(!j.ca)T('cat','','CAT —','DXLog не отвечает');"
+                "else if(j.ms)T('cat','y','CAT ≠','DXLog показывает '+N[j.cb]+"
+                "', работаем по контроллеру');"
+                "else T('cat','g','CAT','DXLog на связи')}"
+                "function lost(x){document.body.classList.toggle('dead',x);"
+                "$('lost').style.display=x?'block':'none'}"
+                // следующий опрос — только после ответа: запросы не копятся на
+                // 4 сокетах W5100; зависший запрос обрывается через 3 с
+                "function P(){var a=new AbortController(),"
+                "t=setTimeout(function(){a.abort()},3000);"
+                "fetch('/api/state',{signal:a.signal}).then(function(r){"
+                "lost(0);return r.ok?r.json():0})"
+                ".then(function(j){if(j){if(j.ver!=S)location.reload();else U(j)}})"
+                ".catch(function(){lost(1)})"
+                ".then(function(){clearTimeout(t);setTimeout(P,1000)})}"
+                "U(I);setTimeout(P,1000);"
                 "function edL(b,p,cur){var t=prompt('LABEL порта (лат., до 15):',cur);"
                 "if(t!==null){fetch('/label?b='+b+'&p='+p+'&t='+"
                 "encodeURIComponent(t.slice(0,15))).then(function(){location.reload()})}}"
@@ -1212,7 +1275,7 @@
           if (tx != txHold) {
             txHold = tx;
             logEv('C', 9, tx ? 1 : 0);
-            stateVer++; lcdDirty = true;
+            lcdDirty = true;        // без stateVer: веб берёт txh из опроса
           }
         }
       }
@@ -1556,12 +1619,15 @@
                 "<b>OFFLINE</b> (в скобках последний занятый диапазон — липкая "
                 "блокировка) / свободно / диапазон+антенна; «нас не слышит» — "
                 "односторонняя связь.</td></tr>"
-                "<tr><td class=g>TX / RX</td><td>статус трансивера по DXLog: зелёный "
-                "RX — коммутировать можно, красный TX — заморозка.</td></tr>"
+                "<tr><td class=g>плитки</td><td><b>Трансивер</b>: зелёный RX — "
+                "коммутировать можно, красный TX — заморозка, «—» — DXLog молчит. "
+                "<b>Частота</b> из DXLog. <b>Диапазон</b> и откуда он взят; "
+                "«ДЕРЖИМ» — сигнал пропал, остаётся последний. <b>CAT</b> — связь "
+                "с DXLog. Обновляются раз в секунду без перезагрузки.</td></tr>"
                 "<tr><td class=g>баннеры</td><td><b>ДИАПАЗОН ЗАНЯТ!!!!!</b> — "
                 "конфликт; <b>TX — КОММУТАЦИЯ ЗАМОРОЖЕНА</b> — передача; "
                 "<b>НЕТ СВЯЗИ С УСТРОЙСТВОМ</b> — браузер потерял связь "
-                "(опрос каждые 3 с, кнопки гаснут).</td></tr>"
+                "(нет ответа 3 с, кнопки гаснут).</td></tr>"
                 "<tr><td class=g>&#9998;</td><td><b>править</b> под портом — лейбл "
                 "антенны (латиница, до 15: буквы, цифры, пробел, - _ . /). "
                 "Сохраняется в EEPROM.</td></tr>"

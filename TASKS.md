@@ -1,3 +1,15 @@
+# TASKS: mega_web v7.6 — живой статус-блок (31.12.2026)
+
+- [x] `body.tx`: баннер, квадраты, порты; `lost()` через `classList`
+- [x] `catReceive`: убрать `stateVer++` у TX/RX
+- [x] Плитки TX/RX, частота, диапазон, CAT; опрос 1 с
+- [x] MB-сводка
+- [x] Версия 7.6, MANUAL, AGENTS.md, avr-g++ -fsyntax-only
+- [ ] Проверка на плате: TX/RX без перезагрузки; 2–3 открытые вкладки
+  при опросе 1 с не роняют веб
+
+---
+
 # TASKS: mega_web v7.5 — держатель не теряет диапазон (31.12.2026)
 
 - [x] `bandConflict`: `peerPort < 0 && appliedBand == eb` → false до
