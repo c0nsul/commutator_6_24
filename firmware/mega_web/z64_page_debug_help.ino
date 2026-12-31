@@ -91,21 +91,14 @@
       sendHead(c, "200 OK", "text/html; charset=utf-8");
       c.print(F("<!DOCTYPE html><html><head><meta charset=utf-8>"
                 "<meta name=viewport content='width=device-width'>"
-                "<title>Помощь</title><style>"
-                "body{font-family:sans-serif;background:#222;color:#eee;"
-                "margin:12px auto;max-width:640px;padding:0 10px}"
-                ".menu{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px;"
-                "border-bottom:1px solid #444;padding-bottom:8px}"
-                ".menu a{color:#8af;text-decoration:none;font-size:15px;"
-                "padding:5px 10px;border-radius:7px}"
-                ".menu a.cur{background:#3a5;color:#fff}"
-                "h3{font-size:15px;margin:16px 0 6px;color:#cc9}"
+                "<title>Помощь</title><style>"));
+      svcCss(c);
+      c.print(F("h3{font-size:14px;margin:18px 0 6px;color:#9fb0c0;letter-spacing:.08em;text-transform:uppercase}"
                 "table{border-collapse:collapse;width:100%}"
-                "td{padding:6px 8px;border-bottom:1px solid #333;"
-                "vertical-align:top;font-size:14px;line-height:1.4}"
-                "td.g{width:52px;font-size:15px;text-align:center;white-space:nowrap}"
-                ".m{color:#999;font-size:13px}"
-                "</style></head><body>"));
+                "td{padding:7px 8px;border-bottom:1px solid #2a3642;vertical-align:top;font-size:14px;line-height:1.45}"
+                "td.g{width:56px;font-size:15px;text-align:center;white-space:nowrap;color:#8ccaff;font-weight:700}"
+                ".m{color:#9fb0c0;font-size:13px}"
+                "</style></head><body><div class=wrap>"));
       sendMenu(c, MN_HELP);
       c.print(F("<h3>LCD: иконки в правой части строки 1</h3>"
                 "<p class=m>Иконки занимают колонки 12&ndash;15 — таблица идёт "
@@ -183,5 +176,5 @@
                 "обслуживание (тест реле, мультибанд, debug log). Названия антенн и "
                 "мультибанд-группы синхронизируются между платами автоматически.</td></tr>"
                 "</table>"
-                "</body></html>"));
+                "</div></body></html>"));
     }

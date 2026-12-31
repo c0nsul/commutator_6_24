@@ -8,41 +8,35 @@
     void sendMbCfgPage(Print &c) {
       sendHead(c, "200 OK", "text/html; charset=utf-8");
       c.print(F("<!DOCTYPE html><html><head><meta charset=utf-8>"
-                "<meta name=viewport content='width=device-width'>"
-                "<title>Мультибанд</title><style>"
-                "body{font-family:sans-serif;background:#222;color:#eee;"
-                "text-align:center;margin:10px}"
-                ".grp{border:1px solid #444;border-radius:10px;margin:12px auto;"
-                "padding:10px;max-width:560px;text-align:left}"
-                ".row{display:flex;gap:10px;align-items:center;margin:4px 0}"
-                ".bd{width:48px;font-weight:700;color:#8af;text-align:right}"
-                "button{border:0;border-radius:8px;padding:6px 12px;cursor:pointer;"
-                "font-size:14px;background:#666;color:#fff;margin:4px}"
-                "label{font-size:12px;color:#999}"
-                ".note{color:#aa8;font-size:13px;text-align:center}a{color:#8af}"
-                ".menu{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;"
-                "margin-bottom:12px;border-bottom:1px solid #444;padding-bottom:8px}"
-                ".menu a{color:#8af;text-decoration:none;font-size:15px;"
-                "padding:5px 10px;border-radius:7px}"
-                ".menu a.cur{background:#3a5;color:#fff}"
-                "</style></head><body>"));
+                "<meta name=viewport content='width=device-width,initial-scale=1'>"
+                "<title>Мультибанд</title><style>"));
+      svcCss(c);
+      c.print(F(".brow{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;margin:6px 0}"
+                ".bd{font-weight:800;color:#8ccaff;font-size:15px;min-width:48px}"
+                ".brow label{display:inline-flex;align-items:center;gap:5px;font-size:14px;"
+                "color:#c7d3e0;padding:5px 8px;border:1px solid #2a3642;border-radius:8px;cursor:pointer}"
+                ".brow input{width:auto;transform:scale(1.25)}"
+                ".gh{display:flex;align-items:baseline;gap:10px;margin-bottom:4px}"
+                ".gh b{font-size:17px}"
+                "</style></head><body><div class=wrap>"));
       sendMenu(c, MN_MB);
-      c.print(F("<h3>МУЛЬТИБАНД-ГРУППЫ</h3>"
-                "<div class=note>Группа = порты одной антенны на тройнике "
-                "(по одному на диапазон). Пока антенна занята — её порты "
-                "блокируются у второй станции. Отметьте НАШИ порты-члены.<br>"
-                "Маски и названия антенн синхронизируются между платами "
-                "автоматически — достаточно настроить на одной. "
-                "Пустая группа не действует; «Удалить» = маска 0.</div>"));
+      c.print(F("<div class=sec-k style='margin-top:0'><b>Мультибанд-группы</b></div>"
+                "<div class=card><div class=note>Группа = порты одной антенны на тройнике "
+                "(по одному на диапазон). Пока антенна занята — её порты блокируются "
+                "у второй станции. Отметьте НАШИ порты-члены.<br>"
+                "Маски и названия антенн синхронизируются между платами автоматически — "
+                "достаточно настроить на одной. Пустая группа не действует; "
+                "«Удалить» = маска 0.</div></div>"));
 
-      char buf[80];
+      char buf[96];
       for (uint8_t g = 0; g < MB_GROUPS; g++) {
         snprintf(buf, sizeof(buf),
-                "<div class=grp id=g%u><b>Группа %u</b>", g, g);
+                "<div class=card id=g%u><div class=gh><b>Группа %u</b>", g, g);
         c.print(buf);
-        if (!mbMask[g]) c.print(F(" <span class=note>(пустая)</span>"));
+        if (!mbMask[g]) c.print(F("<span class=note>(пустая)</span>"));
+        c.print(F("</div>"));
         for (uint8_t b = 0; b < BAND_COUNT; b++) {
-          snprintf(buf, sizeof(buf), "<div class=row><span class=bd>%s</span>",
+          snprintf(buf, sizeof(buf), "<div class=brow><span class=bd>%s</span>",
                   BAND_NAMES[b]);
           c.print(buf);
           for (uint8_t p = 0; p < PORT_COUNT; p++) {
@@ -55,14 +49,14 @@
           }
           c.print(F("</div>"));
         }
-        c.print(F("<button onclick=\"save("));
+        c.print(F("<button class=primary onclick='save("));
         c.print(g);
-        c.print(F(")\">Сохранить</button><button onclick=\"del("));
+        c.print(F(")'>Сохранить</button> <button onclick='del("));
         c.print(g);
-        c.print(F(")\">Удалить</button></div>"));
+        c.print(F(")'>Удалить</button></div>"));
       }
-      c.print(F("<div class=note><a href='/'>← На главную</a> · "
-                "<a href='/settings'>Настройки</a></div>"
+      c.print(F("<div class=note><a href='/settings'>← Настройки</a> · "
+                "<a href='/'>Главная</a></div></div>"
                 "<script>function save(g){var m=0;"
                 "document.querySelectorAll('#g'+g+' input')"
                 ".forEach(function(cb){if(cb.checked)m|=(1<<+cb.dataset.i)});"

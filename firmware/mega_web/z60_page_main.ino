@@ -26,6 +26,32 @@
       c.print(F("</div>"));
     }
 
+    // Общий CSS сервисных страниц (/labels, /mbcfg, /help) — единый стиль
+    // с главной и /settings. Экономит flash за счёт дедупликации.
+    // input font-size>=16px — иначе iOS зумит формы при фокусе.
+    void svcCss(Print &c) {
+      c.print(F("*{box-sizing:border-box}html{background:#0e1318}"
+                "body{margin:0;background:#0e1318;color:#f1f5f9;"
+                "font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;font-size:16px;line-height:1.4}"
+                ".wrap{max-width:860px;margin:0 auto;padding:14px 16px 30px}"
+                ".menu{display:flex;gap:8px;flex-wrap:wrap;padding-bottom:14px;"
+                "border-bottom:1px solid #33414f;margin-bottom:16px}"
+                ".menu a{color:#b9d7ff;text-decoration:none;font-size:14px;padding:7px 12px;"
+                "border-radius:8px;background:#182029;border:1px solid #33414f}"
+                ".menu a:hover{background:#22303d}"
+                ".menu a.cur{background:#1f8a62;border-color:#1f8a62;color:#fff}"
+                ".card{background:#182029;border:1px solid #33414f;border-radius:14px;padding:14px 16px;margin-bottom:10px}"
+                ".note{color:#9fb0c0;font-size:13px}"
+                ".sec-k{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin:18px 0 8px}"
+                ".sec-k b{font-size:14px;letter-spacing:.08em;text-transform:uppercase;color:#9fb0c0}"
+                "button{border:1px solid #3b4754;border-radius:8px;padding:9px 14px;cursor:pointer;"
+                "font-size:15px;font-weight:700;background:#22303d;color:#f1f5f9;touch-action:manipulation}"
+                "button:hover{background:#2c3e4f}"
+                "button.primary{background:#1f8a62;border-color:#1f8a62}"
+                "input{background:#0e1318;color:#f1f5f9;border:1px solid #3b4754;border-radius:8px;padding:7px 8px;font-size:16px}"
+                "a{color:#8ccaff}"));
+    }
+
     void printBlockReason(Print &c, uint8_t r) {
       switch (r) {
         case BLK_NO_BAND: c.print(F("нет сигнала диапазона")); break;
@@ -163,9 +189,15 @@
                 ".ports{grid-template-columns:repeat(2,minmax(0,1fr))}"
                 ".bands{grid-template-columns:repeat(3,minmax(0,1fr))}}"
                 "@media(max-width:620px){.wrap{padding:10px}.topbar{gap:10px}"
-                ".nav{margin-left:0}.hero{grid-template-columns:1fr}"
+                ".nav{margin-left:0}.nav a{padding:11px 15px;font-size:15px}"
+                ".hero{grid-template-columns:1fr}"
                 ".hero .hcard.band{grid-column:auto}.v{font-size:42px}"
-                ".portbtn{min-height:100px}}"
+                ".portbtn{min-height:112px;padding:14px}"
+                ".portbtn .pname{font-size:21px}"
+                ".band b{font-size:22px}.band span{font-size:13px}"
+                ".pill{padding:8px 12px;font-size:14px}}"
+                ".portbtn,.nav a{touch-action:manipulation;"
+                "-webkit-tap-highlight-color:transparent}"
                 "</style></head><body>"));
 
       char buf[128];                 // UTF-8 кириллица = 2 байта/символ!
@@ -270,7 +302,7 @@
         c.print(BAND_NAMES[b]);
         c.print(F("</b><span>"));
         if (conf) c.print(F("КОНФЛИКТ"));
-        else if (ours) c.print(F("МЫ"));
+        else if (ours) c.print(ownRoleName());
         else if (peer) { c.print(F("⛔ ")); c.print(peerRoleName()); }
         else if (req) c.print(F("ЗАПРОШЕН"));
         else c.print(F("СВОБОДЕН"));

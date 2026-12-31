@@ -8,47 +8,39 @@
     void sendLabelsPage(Print &c) {
       sendHead(c, "200 OK", "text/html; charset=utf-8");
       c.print(F("<!DOCTYPE html><html><head><meta charset=utf-8>"
-                "<meta name=viewport content='width=device-width'>"
-                "<title>Названия антенн</title><style>"
-                "body{font-family:sans-serif;background:#222;color:#eee;text-align:center;margin:10px}"
-                ".grp{border:1px solid #444;border-radius:10px;margin:10px auto;padding:8px;"
-                "max-width:900px;text-align:left}"
-                ".row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:5px 0}"
-                ".bd{width:48px;font-weight:700;color:#8af;text-align:right}"
-                "form{display:flex;gap:4px;align-items:center}"
-                "input{background:#333;color:#eee;border:1px solid #555;padding:5px;"
-                "font-size:14px;width:120px}"
-                "button{border:0;border-radius:7px;padding:6px 9px;cursor:pointer;"
-                "font-size:13px;background:#666;color:#fff}"
-                ".note{color:#aa8;font-size:13px;text-align:center}a{color:#8af}"
-                ".menu{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;"
-                "margin-bottom:12px;border-bottom:1px solid #444;padding-bottom:8px}"
-                ".menu a{color:#8af;text-decoration:none;font-size:15px;"
-                "padding:5px 10px;border-radius:7px}"
-                ".menu a.cur{background:#3a5;color:#fff}"
-                "</style></head><body>"));
+                "<meta name=viewport content='width=device-width,initial-scale=1'>"
+                "<title>Названия антенн</title><style>"));
+      svcCss(c);
+      c.print(F(".brow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}"
+                ".bd{font-weight:800;color:#8ccaff;font-size:18px;min-width:52px}"
+                ".pf{display:flex;gap:6px;align-items:center;margin:2px 0}"
+                ".pf input{width:132px}"
+                ".pf button{padding:7px 12px}"
+                "</style></head><body><div class=wrap>"));
       sendMenu(c, MN_SET);
-      c.print(F("<h3>НАЗВАНИЯ АНТЕНН</h3>"
-                "<div class=note>Латиница до 15 символов: буквы, цифры, пробел, - _ . /.<br>"
-                "Название показывается на главной и на LCD.</div>"));
+      c.print(F("<div class=sec-k style='margin-top:0'><b>Названия антенн</b></div>"
+                "<div class=card><div class=note>Латиница до 15 символов: буквы, цифры, "
+                "пробел, - _ . /. Название показывается на главной и на LCD. "
+                "Синхронизируется между платами автоматически — достаточно "
+                "ввести на одной.</div></div>"));
       for (uint8_t b = 0; b < BAND_COUNT; b++) {
-        c.print(F("<div class=grp><div class=row><span class=bd>"));
+        c.print(F("<div class=card><div class=brow><span class=bd>"));
         c.print(BAND_NAMES[b]);
         c.print(F("</span>"));
         for (uint8_t p = 0; p < PORT_COUNT; p++) {
-          c.print(F("<form action='/label'><input type=hidden name=b value="));
+          c.print(F("<form class=pf action='/label'><input type=hidden name=b value="));
           c.print(b);
           c.print(F("><input type=hidden name=p value="));
           c.print(p);
           c.print(F("><input type=hidden name=back value=1>"
                     "<input name=t maxlength=15 value='"));
           c.print(labels[b][p]);
-          c.print(F("'><button>OK</button></form>"));
+          c.print(F("'><button class=primary>OK</button></form>"));
         }
         c.print(F("</div></div>"));
       }
       c.print(F("<div class=note><a href='/settings'>← Настройки</a> · "
-                "<a href='/'>Главная</a></div></body></html>"));
+                "<a href='/'>Главная</a></div></div></body></html>"));
     }
 
     // ------------------------- СТРАНИЦА НАСТРОЕК -------------------------
@@ -66,7 +58,7 @@
     void sendSettingsPage(Print &c) {
       sendHead(c, "200 OK", "text/html; charset=utf-8");
       c.print(F("<!DOCTYPE html><html><head><meta charset=utf-8>"
-                "<meta name=viewport content='width=device-width'>"
+                "<meta name=viewport content='width=device-width,initial-scale=1'>"
                 "<title>Настройки</title><style>"
                 "*{box-sizing:border-box}html{background:#0e1318}"
                 "body{margin:0;background:#0e1318;color:#f1f5f9;"
@@ -91,7 +83,7 @@
                 ".row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}"
                 ".lbl{font-size:14px;color:#9fb0c0;font-weight:700;min-width:120px}"
                 "input{background:#0e1318;color:#f1f5f9;border:1px solid #3b4754;"
-                "border-radius:8px;padding:7px 6px;font-size:15px;width:46px;"
+                "border-radius:8px;padding:7px 6px;font-size:16px;width:50px;"
                 "text-align:center}"
                 "input[type=checkbox]{width:auto;transform:scale(1.3)}"
                 "button{border:1px solid #3b4754;border-radius:8px;padding:8px 14px;"
