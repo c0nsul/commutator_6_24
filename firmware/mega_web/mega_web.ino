@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 7.7 (31.12.2026)
+    * Версия: 7.8 (31.12.2026)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -49,7 +49,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "7.7";
+    const char FW_VERSION[] = "7.8";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -113,6 +113,18 @@
     const uint8_t      PEER_PKT_LEN     = 5;     // magic0, magic1, band, port, hears
     const uint16_t     PEER_WAIT_MS     = 2000;  // холодный старт: ждать пира
     const uint32_t     TEST_MODE_MS     = 300000;// авто-выход из теста реле, 5 мин
+
+    // Причины блокировки коммутации (blk в /api/state)
+    enum {
+      BLK_NONE = 0,
+      BLK_NO_BAND,
+      BLK_TX,
+      BLK_BAND,
+      BLK_MB,
+      BLK_BOOT,
+      BLK_TEST,
+      BLK_SRC
+    };
 
     // Повторы W5100: 100мс ×3 → пропавший клиент отпускает чип за ~1.5с
     const uint16_t     NET_RTR_MS       = 100;
@@ -471,6 +483,14 @@
       return m;
     }
 
+    uint8_t activePeerHeld() {         // группы пира с учётом ручного съёма
+      return (peerGone && !peerAlive) ? 0 : peerHeld;
+    }
+
+    bool mbConflict() {                // обе станции реально держат одну группу
+      return (mbHeld() & activePeerHeld()) != 0;
+    }
+
     int8_t mbGroupOf(uint8_t b, uint8_t p) {   // группа порта или -1
       uint32_t bit = 1UL << (b * PORT_COUNT + p);
       for (uint8_t g = 0; g < MB_GROUPS; g++)
@@ -480,10 +500,11 @@
 
     // Порт запрещён к выбору: входит в группу, занятую пиром
     bool mbBlocked(uint8_t b, uint8_t p) {
-      if (!peerHeld || (peerGone && !peerAlive)) return false;
+      uint8_t held = activePeerHeld();
+      if (!held) return false;
       uint32_t bit = 1UL << (b * PORT_COUNT + p);
       for (uint8_t g = 0; g < MB_GROUPS; g++)
-        if ((peerHeld >> g & 1) && (mbMask[g] & bit)) return true;
+        if ((held >> g & 1) && (mbMask[g] & bit)) return true;
       return false;
     }
 
@@ -502,6 +523,26 @@
       return !(me[3] <= peerIP[3]);
     }
 
+    uint8_t blockReason() {
+      if (testMode) return BLK_TEST;
+      if (txHold) return BLK_TX;
+      if (curBand < 0) return BLK_NO_BAND;
+      if (!peerAlive && (long)(millis() - bootGraceUntil) < 0) return BLK_BOOT;
+      if (bandConflict()) return BLK_BAND;
+      if (mbYield()) return BLK_MB;
+      return BLK_NONE;
+    }
+
+    uint8_t selectBlockReason(int8_t band, int8_t port) {
+      if (testMode) return BLK_TEST;
+      if (txHold) return BLK_TX;
+      if (band < 0) return BLK_NO_BAND;
+      if (band != effBand()) return BLK_SRC;
+      if (bandConflict()) return BLK_BAND;
+      if (mbBlocked((uint8_t)band, (uint8_t)port)) return BLK_MB;
+      return BLK_NONE;
+    }
+
     // Применяет (band, port) к реле, если изменилось
     void syncRelays() {
       if (testMode) return;                    // тест реле — штатная логика молчит
@@ -518,9 +559,9 @@
       // убирает гонку «обе платы включили один диапазон до первого UDP».
       if (!peerAlive && (long)(millis() - bootGraceUntil) < 0) return;
 
-      int8_t rb = nb, rp = np;
-      if (bandConflict() || mbYield()) { rb = -1; rp = -1; }  // КАТЕГОРИЧЕСКИ:
-                               // диапазон/антенна заняты пиром — не коммутируем
+      uint8_t br = blockReason();
+      int8_t rb = (br == BLK_BAND || br == BLK_MB) ? -1 : nb;
+      int8_t rp = (rb >= 0) ? np : -1;
       // TX: полная заморозка — реле (включая выход диапазона) держат текущее
       // состояние, пока трансивер не вернётся в RX. Защита от дурака:
       // никто и ничто не щёлкает антенными реле под излучением.
@@ -555,7 +596,6 @@
       } else if (s != hwBand && millis() - hwSince >= HW_STABLE_MS) {
         hwBand = s;
         logEv('W', s, 0);
-        syncRelays();
       }
     }
 
@@ -566,15 +606,10 @@
       if (b < -1 || b >= BAND_COUNT || p < -1 || p >= PORT_COUNT) return 400;
       int8_t band = (b >= 0) ? (int8_t)b : curBand;
       if (band < 0 || band >= BAND_COUNT) return 400;
-      if (txHold) return 423;                    // TX — управление заморожено
-      int8_t src = effBand();                    // источник: HW или DXLog CAT
-      if (band != src) return 423;               // иной диапазон сменить нельзя —
-      // занято пиром (держит / офлайн-липкая / чужая заявка при нашем
-      // проигрыше tie-break) — вся логика в bandConflict()
-      if (bandConflict()) return 409;
-      // порт в группе, занятой пиром (мультибанд-антенна) — запрет выбора
       int8_t rp2 = (p >= 0) ? (int8_t)p : (int8_t)lastPort[band];
-      if (mbBlocked((uint8_t)band, (uint8_t)rp2)) return 409;
+      uint8_t br = selectBlockReason(band, rp2);
+      if (br == BLK_TX || br == BLK_SRC || br == BLK_TEST) return 423;
+      if (br != BLK_NONE) return 409;
 
       /* ВЕБ-ВЫБОР ДИАПАЗОНА ОТКЛЮЧЁН — нет аппаратных средств смены диапазона,
         его задаёт контроллер 6×2. Оставлено на случай расширения:
@@ -687,12 +722,13 @@
       char sk[2 * MAX_SOCK_NUM + 1] = {0};
       for (uint8_t i = 0; i < sockCount(); i++)
         snprintf(sk + 2 * i, 3, "%02x", EthernetClient(i).status());
-      snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"pa\":%d,\"hears\":%d,\"hw\":%d,\"hs\":%d,\"sk\":\"%s\",\"up\":%lu,\"rst\":%u,\"hang\":\"%s\",\"netr\":%u,\"ver\":%u,\"fw\":\"%s\",\"ca\":%d,\"cb\":%d,\"cf\":%lu,\"cd\":%u,\"txh\":%d,\"ms\":%d}",
+      snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"pa\":%d,\"hears\":%d,\"hw\":%d,\"hs\":%d,\"sk\":\"%s\",\"up\":%lu,\"rst\":%u,\"hang\":\"%s\",\"netr\":%u,\"ver\":%u,\"fw\":\"%s\",\"ca\":%d,\"cb\":%d,\"cf\":%lu,\"cd\":%u,\"txh\":%d,\"ms\":%d,\"ab\":%d,\"ap\":%d,\"blk\":%u}",
               curBand, curPort, peerBand, peerPort, peerAlive ? 1 : 0, peerHearsUs ? 1 : 0,
               hwBand >= 0 ? 1 : 0, Ethernet.hardwareStatus(), sk, millis() / 1000,
               bb.resets, hangName(), bb.netr, stateVer, FW_VERSION,
               catActive ? 1 : 0, catBand, (unsigned long)catFreqHz,
-              catDrops, txHold ? 1 : 0, catMismatch() ? 1 : 0);
+              catDrops, txHold ? 1 : 0, catMismatch() ? 1 : 0,
+              appliedBand, appliedPort, blockReason());
     }
 
     // ------------------------- ПАРСИНГ ЗАПРОСА -------------------------
@@ -823,6 +859,7 @@
                 ".off{background:#555;color:#ccc}"
                 ".on{background:#28a428;color:#fff}"
                 ".busy{background:#a33;color:#fff}"
+                ".sq.req{background:#665500;color:#ffd;box-shadow:inset 0 0 0 2px #da6}"
                 // TX-заморозка: класс tx на body ставит скрипт, без reload
                 "#txw{display:none}body.tx #txw{display:block}"
                 "#txcat{display:none}#txcat button{margin-top:8px;padding:8px 12px;"
@@ -878,7 +915,8 @@
 
       char buf[128];                 // UTF-8 кириллица = 2 байта/символ!
       IPAddress lip = Ethernet.localIP();
-      // Шапка: название + IP + версия | текущий диапазон.
+      int8_t showBand = (appliedBand >= 0) ? appliedBand : curBand;
+      // Шапка: название + IP + версия | фактически подключённый диапазон.
       // Статика — через F() в PROGMEM, snprintf только под числа:
       // так переполнение невозможно в принципе.
       c.print(F("<div id=lost>НЕТ СВЯЗИ С УСТРОЙСТВОМ</div>"));
@@ -888,8 +926,11 @@
       c.print(buf);
       c.print(F("</span> <span class=ver>v"));
       c.print(FW_VERSION);
-      c.print(F("</span></div><div class=cur>диапазон: "));
-      c.print(curBand >= 0 ? BAND_NAMES[curBand] : "—");
+      c.print(F("</span></div><div class=cur>подключено: "));
+      if (appliedBand >= 0) {
+        c.print(BAND_NAMES[appliedBand]);
+        if (appliedPort >= 0) { c.print(F(" P")); c.print(appliedPort + 1); }
+      } else c.print(F("—"));
       c.print(F("</div></div>"));
 
       // Вторая строка: состояние второй станции
@@ -918,49 +959,63 @@
 
       // Место под варнинг: конфликт = HW-команда на занятый диапазон
       bool conflict = bandConflict();
+      uint8_t br = blockReason();
+      bool hardLock = (br == BLK_TX || br == BLK_BOOT ||
+                       br == BLK_TEST || br == BLK_BAND);
       if (conflict) c.print(F("<div class=warn>ДИАПАЗОН ЗАНЯТ!!!!!</div>"));
       c.print(F("<div class=warn id=txw>TX — КОММУТАЦИЯ ЗАМОРОЖЕНА</div>"
                 "<div class=warn id=txcat>СВЯЗЬ С DXLog ПОТЕРЯНА ВО ВРЕМЯ ПЕРЕДАЧИ<br>"
                 "Коммутация остаётся заблокированной до подтверждения приёма.<br>"
                 "<button type=button onclick='txc()'>НЕТ ПЕРЕДАЧИ — СНЯТЬ БЛОКИРОВКУ</button></div>"));
       if (mbYield()) c.print(F("<div class=warn>АНТЕННА ЗАНЯТА ВТОРОЙ СТАНЦИЕЙ</div>"));
+      if (mbConflict()) c.print(F("<div class=warn>КОНФЛИКТ МУЛЬТИБАНД-АНТЕННЫ</div>"));
+      if (testMode) c.print(F("<div class=warn>ТЕСТ РЕЛЕ — ШТАТНАЯ КОММУТАЦИЯ ОТКЛЮЧЕНА</div>"));
 
       // Диапазоны — цветные квадраты (индикаторы, выбор только аппаратно)
       c.print(F("<div class=lbl>Диапазоны:</div><div class=bands>"));
       for (uint8_t ui = 0; ui < BAND_COUNT; ui++) {
         uint8_t b = BAND_UI_ORDER[ui];
         c.print(F("<div class='sq "));
-        c.print((b == peerBand && b != appliedBand) ? F("busy")
-                : (b == curBand ? F("on") : F("off")));
+        c.print((b == appliedBand) ? F("on")
+                : (b == peerBand && b != appliedBand) ? F("busy")
+                : (b == curBand) ? F("req") : F("off"));
         c.print(F("'>"));
         c.print(BAND_NAMES[b]);
         c.print(F("</div>"));
       }
       c.print(F("</div>"));
 
-      // Один ряд портов — только на активном диапазоне
-      if (curBand >= 0) {
+      if (appliedBand >= 0 && curBand >= 0 &&
+          (curBand != appliedBand || curPort != appliedPort)) {
+        c.print(F("<div class=lbl>Запрошен: "));
+        c.print(BAND_NAMES[curBand]);
+        if (curPort >= 0) { c.print(F(" P")); c.print(curPort + 1); }
+        c.print(F(" — ожидание переключения</div>"));
+      }
+
+      // Один ряд портов — по фактически подключённому диапазону
+      if (showBand >= 0) {
         snprintf(buf, sizeof(buf), "<div class=lbl>Порты на %s:</div>",
-                BAND_NAMES[curBand]);
+                BAND_NAMES[showBand]);
         c.print(buf);
         c.print(F("<div class=ports>"));
         for (uint8_t p = 0; p < PORT_COUNT; p++) {
           // Зелёный = реле физически включено (при конфликте ничего не включено)
-          bool act = (curBand == appliedBand && appliedPort >= 0 &&
+          bool act = (showBand == appliedBand && appliedPort >= 0 &&
                       p == (uint8_t)appliedPort);
-          int8_t mbg = mbGroupOf((uint8_t)curBand, p);      // группа или -1
-          bool mbb = mbBlocked((uint8_t)curBand, p);        // занят пиром
+          int8_t mbg = mbGroupOf((uint8_t)showBand, p);      // группа или -1
+          bool mbb = mbBlocked((uint8_t)showBand, p);        // занят пиром
           c.print(F("<div class=pwrap><button class='port "));
           c.print(act ? F("on") : (mbb ? F("busy") : F("off")));
-          if (conflict || mbb) {
+          if (hardLock || mbb) {
             c.print(F(" dis' disabled>"));
           } else {
             snprintf(buf, sizeof(buf),
-                    "' onclick=\"location='/set?band=%d&port=%u'\">", curBand, p);
+                    "' onclick=\"location='/set?band=%d&port=%u'\">", showBand, p);
             c.print(buf);
           }
-          if (labels[curBand][p][0]) {
-            c.print(labels[curBand][p]);
+          if (labels[showBand][p][0]) {
+            c.print(labels[showBand][p]);
           } else {
             c.print('P');
             c.print(p + 1);
@@ -968,7 +1023,7 @@
           snprintf(buf, sizeof(buf),
                   "</button><button class=ed onclick=\"edL(%d,%u,'%s')\">"
                   "✎ править</button>",
-                  curBand, p, labels[curBand][p]);
+                  showBand, p, labels[showBand][p]);
           c.print(buf);
           if (mbg >= 0) {
             snprintf(buf, sizeof(buf), "<div class=mbc>мультибанд, группа %d</div>", mbg);
@@ -992,14 +1047,17 @@
       // Сводка только настроенных мультибанд-групп (меняется редко → без live)
       c.print(F("<div class=mbs>"));
       uint8_t ours = mbHeld();
+      uint8_t theirsMask = activePeerHeld();
       for (uint8_t g = 0; g < MB_GROUPS; g++) {
         if (!mbMask[g]) continue;
         bool mine = ours >> g & 1;
-        bool theirs = (peerHeld >> g & 1) && !(peerGone && !peerAlive);
+        bool theirs = theirsMask >> g & 1;
+        bool conf = mine && theirs;
         snprintf(buf, sizeof(buf), "<div class=%s>Мультибанд-группа %u: ",
-                mine ? "on" : theirs ? "busy" : "off", g);
+                conf ? "busy" : mine ? "on" : theirs ? "busy" : "off", g);
         c.print(buf);
-        if (mine) {
+        if (conf) c.print(F("КОНФЛИКТ — антенна занята обеими станциями"));
+        else if (mine) {
           snprintf(buf, sizeof(buf), "занята нами — %s, ", BAND_NAMES[appliedBand]);
           c.print(buf);
           if (labels[appliedBand][appliedPort][0]) c.print(labels[appliedBand][appliedPort]);
@@ -1033,11 +1091,24 @@
                 "else T('trx','g','RX','приём — можно переключать');"
                 "var f=j.cf?(j.cf/1e6).toFixed(5):'';"
                 "T('frq','',f?f.slice(0,-2)+'.'+f.slice(-2):'—',f?'МГц':'нет данных от DXLog');"
-                "var b=N[j.band];"
-                "if(j.band<0)T('src','','—','нет сигнала диапазона');"
-                "else if(j.hw)T('src','',b,'от контроллера');"
-                "else if(j.cb>=0)T('src','',b,'по частоте из DXLog');"
-                "else T('src','y','ДЕРЖИМ '+b,'нет сигнала диапазона — остаётся последний');"
+                "var b=N[j.band],ab=N[j.ab];"
+                "if(j.ab>=0){var s='',c='';"
+                "if(j.band==j.ab&&j.port==j.ap){"
+                "if(j.hw)s='от контроллера';"
+                "else if(j.cb>=0)s='по частоте из DXLog';"
+                "else{s='нет сигнала диапазона — остаётся последний';c='y'}"
+                "}else if(j.band>=0){s='запрошен '+b+(j.port>=0?' P'+(j.port+1):'');c='y'}"
+                "else s='порт '+(j.ap+1);"
+                "T('src',c,ab,s);"
+                "}else if(j.band>=0){"
+                "var w=j.blk==2?'TX — переключение после приёма':"
+                "j.blk==3?'диапазон занят второй станцией':"
+                "j.blk==4?'антенна занята второй станцией':"
+                "j.blk==5?'ожидание второй станции':"
+                "j.blk==6?'тест реле':"
+                "j.blk==7?'другой диапазон':'нет подключения';"
+                "T('src','y',b,w);"
+                "}else T('src','','—','нет сигнала диапазона');"
                 "if(!j.ca)T('cat','','CAT —','DXLog не отвечает');"
                 "else if(j.ms)T('cat','y','CAT ≠','DXLog показывает '+N[j.cb]+"
                 "', работаем по контроллеру');"
@@ -1237,12 +1308,11 @@
       } else logEv('p', 0, 0);          // нет свободного UDP-сокета
     }
 
-    void pollPeer() {
+    void pollPeerRx() {
       bool wasOffline = !peerAlive;
       peerReceive();
       if (wasOffline && peerAlive) peerTxNow = true;  // сразу ответить
       if (peerAlive && millis() - lastPeerRx > PEER_LOST_MS) peerReset();
-      peerSend();
     }
 
     // ------------------------- CAT: DXLog UDP :12060 -------------------------
@@ -1406,6 +1476,7 @@
       testMode = false;
       logEv('T', 0, 0);
       appliedBand = -2;                // форсировать resync к реальному состоянию
+      stateVer++;
       lcdDirty = true;
     }
 
@@ -1665,11 +1736,16 @@
                 "<tr><td class=g>плитки</td><td><b>Трансивер</b>: зелёный RX — "
                 "коммутировать можно, красный TX — заморозка, «—» — DXLog молчит. "
                 "После потери CAT во время TX красный TX остаётся до подтверждения "
-                "приёма. <b>Частота</b> из DXLog. <b>Диапазон</b> и откуда он взят; "
-                "«ДЕРЖИМ» — сигнал пропал, остаётся последний. <b>CAT</b> — связь "
-                "с DXLog. Обновляются раз в секунду без перезагрузки.</td></tr>"
+                "приёма. <b>Частота</b> из DXLog. <b>Диапазон</b>: подключённый "
+                "из реле; если реле ещё не переключены — запрошенный и причина "
+                "ожидания. «ДЕРЖИМ» — сигнал пропал, остаётся последний. "
+                "<b>CAT</b> — связь с DXLog. Обновляются раз в секунду без "
+                "перезагрузки.</td></tr>"
                 "<tr><td class=g>баннеры</td><td><b>ДИАПАЗОН ЗАНЯТ!!!!!</b> — "
-                "конфликт; <b>TX — КОММУТАЦИЯ ЗАМОРОЖЕНА</b> — передача; "
+                "конфликт; <b>АНТЕННА ЗАНЯТА ВТОРОЙ СТАНЦИЕЙ</b> — мультибанд "
+                "занят пиром; <b>КОНФЛИКТ МУЛЬТИБАНД-АНТЕННЫ</b> — обе станции "
+                "держат одну группу; <b>ТЕСТ РЕЛЕ</b> — штатная коммутация "
+                "отключена; <b>TX — КОММУТАЦИЯ ЗАМОРОЖЕНА</b> — передача; "
                 "<b>СВЯЗЬ С DXLog ПОТЕРЯНА ВО ВРЕМЯ ПЕРЕДАЧИ</b> — блокировка "
                 "остаётся до RX или кнопки подтверждения; "
                 "<b>НЕТ СВЯЗИ С УСТРОЙСТВОМ</b> — браузер потерял связь "
@@ -1683,7 +1759,8 @@
                 "выключен физически.</td></tr>"
                 "</table>"
                 "<div class=m style='margin-top:14px'>Квадраты диапазонов: "
-                "зелёный = активен, красный = занят пиром, серый = свободен "
+                "зелёный = реле применены, янтарный = запрошен и ещё не "
+                "применён, красный = занят пиром, серый = свободен "
                 "(выбор только аппаратно — контроллер 6×2 или DXLog). "
                 "Зелёная кнопка порта = реле физически включено.</div>"
                 "</body></html>"));
@@ -1728,7 +1805,8 @@
           case 200: return redirect(c, "/");
           case 409: return sendErr(c, "409 Conflict", "Диапазон занят другим оператором");
           case 423: return sendErr(c, "423 Locked", txHold ? "TX — коммутация заморожена"
-                                                          : "Диапазон задаёт трансивер");
+                                                  : testMode ? "Тест реле — штатная коммутация отключена"
+                                                             : "Диапазон задаёт трансивер");
           default:  return sendErr(c, "400 Bad Request", "Некорректный запрос");
         }
       }
@@ -2019,29 +2097,34 @@
       }
       char l1[20], l2[20];
       uint8_t sg = ' ';                       // глиф состояния (колонка 12)
-      if (curBand >= 0) {
-        // « CAT» текстом — диапазон пришёл из DXLog. Состояние — глифом:
-        // замок=TX-заморозка, !=HW≠CAT, пауза=HLD (нет источников —
-        // держим holdBand). NOCAT показывает X вместо вышки (кол.13).
-        const char* mk = (hwBand < 0 && catBand >= 0) ? " CAT" : "";
+      bool applied = (appliedBand >= 0 && appliedPort >= 0);
+      int8_t showB = applied ? appliedBand : curBand;
+      int8_t showP = applied ? appliedPort : curPort;
+      if (showB >= 0) {
+        // « CAT» текстом — только если показанный диапазон совпадает
+        // с желаемым и пришёл из DXLog. Состояние — глифом: замок=TX,
+        // !=HW≠CAT, пауза=HLD. NOCAT показывает X вместо вышки (кол.13).
+        bool fromCat = (showB == curBand && hwBand < 0 && catBand >= 0);
+        const char* mk = fromCat ? " CAT" : "";
         sg = txHold ? CH_LOCK
            : catMismatch() ? CH_WARN
            : (hwBand < 0 && catBand < 0) ? CH_PAUSE : ' ';
-        snprintf(l1, sizeof(l1), "%s%s", BAND_NAMES[curBand], mk);
+        snprintf(l1, sizeof(l1), "%s%s", BAND_NAMES[showB], mk);
         // Частота DXLog — приоритет: резервируем её место в конце,
         // лейбл обрезаем до оставшейся ширины (16 колонок LCD).
         char tail[12] = "";
-        if (!bandConflict() && catActive && catFreqHz)
+        if ((!applied || showB == curBand) && !bandConflict() &&
+            catActive && catFreqHz)
           snprintf(tail, sizeof(tail), " %lu.%03lu",
                   (unsigned long)(catFreqHz / 1000000),
                   (unsigned long)(catFreqHz % 1000000 / 1000));
-        if (bandConflict()) {
+        if (!applied && bandConflict()) {
           snprintf(l2, sizeof(l2), "BAND ERROR");
-        } else if (labels[curBand][curPort][0]) {
-          snprintf(l2, 17 - strlen(tail), "%s", labels[curBand][curPort]);
+        } else if (labels[showB][showP][0]) {
+          snprintf(l2, 17 - strlen(tail), "%s", labels[showB][showP]);
           strncat(l2, tail, sizeof(l2) - strlen(l2) - 1);
         } else {
-          snprintf(l2, sizeof(l2), "PORT %u%s", curPort + 1, tail);
+          snprintf(l2, sizeof(l2), "PORT %u%s", showP + 1, tail);
         }
       } else {
         // Нет ни HW, ни CAT: строка 1 = причина, строка 2 = IP.
@@ -2248,8 +2331,13 @@
 
     void loop() {
       wdt_reset();
+      stage(ST_PEER);
+      pollPeerRx();
+      pollCat();
       pollInputs();
-      syncRelays();                    // ловит и peer-события (конфликт вкл/выкл)
+      // Тест реле сам себя не завершит: забыли страницу → авто-выход
+      if (testMode && (long)(millis() - testModeUntil) >= 0) exitTest();
+      syncRelays();                    // свежие peer/CAT/HW → решение по реле
 
       // W5100: всего 4 аппаратных сокета — TIME_WAIT/FIN_WAIT жрут их быстро.
       // Чистим каждую секунду, иначе «пингуется, но HTTP мёртв».
@@ -2265,15 +2353,11 @@
       if (noListenSince && millis() - noListenSince > 60000)
         selfRestart();
 
-      // Тест реле сам себя не завершит: забыли страницу → авто-выход
-      if (testMode && (long)(millis() - testModeUntil) >= 0) exitTest();
-
       // Дренируем очередь клиентов до 4 за итерацию — пока loop занят,
       // входящие не должны копиться в очереди.
       for (uint8_t k = 0; k < 4; k++) { stage(ST_HTTP); handleHttp(); }
       stage(ST_PEER);
-      pollPeer();
-      pollCat();
+      peerSend();
       stage(ST_LCD);
       lcdDraw();
     }
