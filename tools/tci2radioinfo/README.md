@@ -18,12 +18,18 @@ Thetis ──TCI/WebSocket──> tci2radioinfo ──UDP :12060 unicast──> 
 
 ## Запуск «одной кнопкой» — готовый exe (node.js НЕ нужен)
 
-В `dist/` лежит собранный **tci2radioinfo.exe** (~36 МБ, внутри
-node-runtime, ничего устанавливать не надо). Развёртывание на машине
-у трансивера:
+В `dist/` лежат собранные exe под две линейки Windows (внутри
+node-runtime, ничего устанавливать не надо):
+
+| файл | для ОС |
+|---|---|
+| `tci2radioinfo-win10.exe` (~36 МБ) | Windows 10/11, Server 2016+ |
+| `tci2radioinfo-win7.exe` (~30 МБ) | Windows 7/8/8.1 64-бит |
+
+Развёртывание на машине у трансивера:
 
 1. Скопируйте в любую папку два файла:
-   - `dist\tci2radioinfo.exe`
+   - exe **под вашу ОС** из таблицы выше
    - `tci2radioinfo.cfg.example` — переименуйте в `tci2radioinfo.cfg`
      и отредактируйте блокнотом (host/port/target — всё с комментариями)
 2. Двойной клик по exe — мост работает, в консоли видно
@@ -62,7 +68,7 @@ Exe без cfg запустится на умолчаниях (Thetis на то�
 
 ```
 node devfake.js            — эмулятор Thetis (trx щёлкает каждые 6 с)
-tci2radioinfo.exe --port 44001 --target 127.0.0.1 --udpport 12660
+tci2radioinfo-win10.exe --port 44001 --target 127.0.0.1 --udpport 12660
 ```
 
 ## Разработка (на машине с node.js)
@@ -73,8 +79,9 @@ npm test                   # selftest: end-to-end 9 проверок
 node tci2radioinfo.js --host 127.0.0.1 --port 40001 --target 192.168.0.10,192.168.0.11
 ```
 
-Пересборка exe после правок:
+Пересборка exe после правок (обе цели):
 
 ```
-npx pkg tci2radioinfo.js --targets node18-win-x64 --output dist/tci2radioinfo.exe
+npx pkg tci2radioinfo.js --targets node18-win-x64 --output dist/tci2radioinfo-win10.exe
+npx pkg tci2radioinfo.js --targets node14-win-x64 --output dist/tci2radioinfo-win7.exe
 ```
