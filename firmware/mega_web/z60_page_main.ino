@@ -245,7 +245,7 @@
                 "<div id=txcat class='alert bad'>СВЯЗЬ С DXLog ПОТЕРЯНА ВО ВРЕМЯ ПЕРЕДАЧИ<br>"
                 "Коммутация остаётся заблокированной до подтверждения приёма.<br>"
                 "<button type=button onclick='txc()'>НЕТ ПЕРЕДАЧИ — СНЯТЬ БЛОКИРОВКУ</button></div>"));
-      c.print(F("<div id=psvc class='alert warn' style='display:none'>"));
+      c.print(F("<div id=psvc class='alert bad' style='display:none'>"));
       c.print(peerRoleName());
       c.print(F(" ПЕРЕВЁЛ КОММУТАТОР НА ОБСЛУЖИВАНИЕ — управление заблокировано"));
       c.print(F("</div>"));
