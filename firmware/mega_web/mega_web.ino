@@ -1,6 +1,6 @@
     /*
     * mega_web.ino — «Мозги» коммутатора 6×24: веб-управление реле
-    * Версия: 8.8 (31.12.2026)
+    * Версия: 8.9 (02.01.2027)
     * ---------------------------------------------------------------
     * УНИВЕРСАЛЬНАЯ прошивка: один бинарник для обоих устройств (А и Б).
     * Различие — только настройки в EEPROM (страница /settings).
@@ -74,7 +74,7 @@
     #include <EEPROM.h>
     #include <avr/wdt.h>
 
-    const char FW_VERSION[] = "8.8";
+    const char FW_VERSION[] = "8.9";
 
     // ------------------------- ПИНЫ (pins.txt) -------------------------
 
@@ -136,7 +136,7 @@
     const uint32_t     PEER_LOST_MS     = 5000;  // нет пакетов → peerAlive=false
     const uint8_t      PEER_MAGIC0      = 0xC6;
     const uint8_t      PEER_MAGIC1      = 0x24;
-    const uint8_t      PEER_PKT_LEN     = 8;     // magic0/1, band, port, hears|held, claim, cfgVer, cfgCrc
+    const uint8_t      PEER_PKT_LEN     = 8;     // magic0/1, band, port, hears|held, claim|svc, cfgVer, cfgCrc
     const uint16_t     PEER_WAIT_MS     = 2000;  // холодный старт: ждать пира
     const uint32_t     TEST_MODE_MS     = 300000;// авто-выход из теста реле, 5 мин
 
@@ -149,7 +149,8 @@
       BLK_MB,
       BLK_BOOT,
       BLK_TEST,
-      BLK_SRC
+      BLK_SRC,
+      BLK_PSVC    // пир в обслуживании (тесте реле) — управление запрещено
     };
 
     // Повторы W5100: 100мс ×3 → пропавший клиент отпускает чип за ~1.5с
@@ -280,6 +281,8 @@
     uint32_t      mbMask[MB_GROUPS];
     uint8_t       peerHeld = 0;         // sticky, как peerBand
     uint8_t       peerClaim = 0;        // sticky: заявки пира на mb-группы
+    bool      peerService = false;      // пир в тесте реле (bit7 p[5]); НЕ липкий:
+                                        // неслышный пир не может удерживать блок
     bool      rebootPending = false; // /reboot: jmp 0 после отправки ответа
     bool          beat     = false;  // мигающая * на LCD
     unsigned long lastBeat = 0;

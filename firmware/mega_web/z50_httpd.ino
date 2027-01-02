@@ -105,13 +105,13 @@
       char sk[2 * MAX_SOCK_NUM + 1] = {0};
       for (uint8_t i = 0; i < sockCount(); i++)
         snprintf(sk + 2 * i, 3, "%02x", EthernetClient(i).status());
-      int wr = snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"pa\":%d,\"hears\":%d,\"hw\":%d,\"hs\":%d,\"sk\":\"%s\",\"up\":%lu,\"rst\":%u,\"hang\":\"%s\",\"netr\":%u,\"ver\":%u,\"fw\":\"%s\",\"ca\":%d,\"cb\":%d,\"cf\":%lu,\"cd\":%u,\"txh\":%d,\"ms\":%d,\"ab\":%d,\"ap\":%d,\"blk\":%u}",
+      int wr = snprintf(b, n, "{\"band\":%d,\"port\":%d,\"peer\":%d,\"pport\":%d,\"pa\":%d,\"hears\":%d,\"hw\":%d,\"hs\":%d,\"sk\":\"%s\",\"up\":%lu,\"rst\":%u,\"hang\":\"%s\",\"netr\":%u,\"ver\":%u,\"fw\":\"%s\",\"ca\":%d,\"cb\":%d,\"cf\":%lu,\"cd\":%u,\"txh\":%d,\"ms\":%d,\"ab\":%d,\"ap\":%d,\"blk\":%u,\"ps\":%d}",
               curBand, curPort, peerBand, peerPort, peerAlive ? 1 : 0, peerHearsUs ? 1 : 0,
               hwBand >= 0 ? 1 : 0, Ethernet.hardwareStatus(), sk, millis() / 1000,
               bb.resets, hangName(), bb.netr, stateVer, FW_VERSION,
               catActive ? 1 : 0, catBand, (unsigned long)catFreqHz,
               catDrops, txHold ? 1 : 0, catMismatch() ? 1 : 0,
-              appliedBand, appliedPort, blockReason());
+              appliedBand, appliedPort, blockReason(), peerService ? 1 : 0);
       if (wr < 0 || wr >= (int)n) noteJsonTrunc(0);
     }
 

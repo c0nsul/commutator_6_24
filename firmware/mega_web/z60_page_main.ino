@@ -61,6 +61,7 @@
         case BLK_BOOT: c.print(F("ожидание ")); c.print(peerRoleName()); break;
         case BLK_TEST: c.print(F("тест реле")); break;
         case BLK_SRC: c.print(F("другой диапазон")); break;
+        case BLK_PSVC: c.print(F("обслуживание у ")); c.print(peerRoleName()); break;
         default: c.print(F("нет подключения")); break;
       }
     }
@@ -244,6 +245,10 @@
                 "<div id=txcat class='alert bad'>СВЯЗЬ С DXLog ПОТЕРЯНА ВО ВРЕМЯ ПЕРЕДАЧИ<br>"
                 "Коммутация остаётся заблокированной до подтверждения приёма.<br>"
                 "<button type=button onclick='txc()'>НЕТ ПЕРЕДАЧИ — СНЯТЬ БЛОКИРОВКУ</button></div>"));
+      c.print(F("<div id=psvc class='alert warn' style='display:none'>"));
+      c.print(peerRoleName());
+      c.print(F(" ПЕРЕВЁЛ КОММУТАТОР НА ОБСЛУЖИВАНИЕ — управление заблокировано"));
+      c.print(F("</div>"));
       if (conflict) c.print(F("<div class='alert bad show'>ДИАПАЗОН ЗАНЯТ ВТОРОЙ СТАНЦИЕЙ</div>"));
       if (mbYield()) c.print(F("<div class='alert warn show'>АНТЕННА ЗАНЯТА ИЛИ ЗАЯВЛЕНА ВТОРОЙ СТАНЦИЕЙ</div>"));
       if (mbConflict()) c.print(F("<div class='alert bad show'>КОНФЛИКТ МУЛЬТИБАНД-АНТЕННЫ</div>"));
@@ -430,6 +435,7 @@
                 "function FMT(n){var s=''+n,o='';while(s.length>3){o='.'+s.slice(-3)+o;s=s.slice(0,-3)}return s+o}"
                 "function U(j){document.body.classList.toggle('tx',!!j.txh);"
                 "$('txcat').style.display=(j.txh&&!j.ca)?'block':'none';"
+                "$('psvc').style.display=j.ps?'block':'none';"
                 "var tc=$('trxCard');"
                 "if(j.txh){tc.className='hcard trx tx';SX('trxState','TX');"
                 "SX('trxSub',j.ca?'передача — переключение заблокировано':'последнее состояние — передача, CAT потерян');}"
@@ -459,7 +465,7 @@
                 "if(!j.ca){cp.className='pill off';cp.textContent='○ CAT';}"
                 "else if(j.ms){cp.className='pill warn';cp.textContent='● CAT ≠';}"
                 "else{cp.className='pill ok';cp.textContent='● CAT';}"
-                "var h=!!j.txh||j.blk==2||j.blk==3||j.blk==5||j.blk==6;"
+                "var h=!!j.txh||j.ps||j.blk==2||j.blk==3||j.blk==5||j.blk==6;"
                 "var q=document.querySelectorAll('.portbtn');"
                 "for(var i=0;i<q.length;i++){var x=q[i],mb=x.getAttribute('data-mb')=='1';"
                 "x.disabled=h||mb;x.classList.toggle('locked',h||mb);}}"

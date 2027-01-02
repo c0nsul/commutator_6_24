@@ -11,7 +11,9 @@
       // блокировка), пока пир не вернётся или оператор не поставит peerGone.
       peerAlive = false;
       peerHearsUs = false;
-      logEv('P', peerBand, 0);
+      peerService = false;   // НЕ липкий: неслышный пир не может держать блок
+                             // обслуживания — тест самоистекающий (5 мин),
+                             // а вечный запрет управления хуже риска
       stateVer++;
       lcdDirty = true;
     }
@@ -51,18 +53,20 @@
           lcdDirty = true;
         }
         // p[4]: bit0 = «я вас слышу», биты 1-7 = маска занятых mb-групп
-        // p[5]: биты 0-6 = маска заявок на mb-группы
+        // p[5]: биты 0-6 = маска заявок на mb-группы, bit7 = «я в обслуживании»
+        // (тест реле). bit7 маскируется старыми прошивками — совместимо.
         bool hears = (p[4] & 1) != 0;
         uint8_t held = p[4] >> 1;
         uint8_t claim = p[5] & 0x7F;
+        bool svc = (p[5] & 0x80) != 0;
         // p[6]/p[7]: версия и CRC конфига пира — решаем, не стянуть ли его
         // labels+mbMask (cfgSyncTick); на состояние веба не влияют.
         peerCfgVer = p[6];
         peerCfgCrc = p[7];
         if (b == peerBand && pp == peerPort && hears == peerHearsUs &&
-            held == peerHeld && claim == peerClaim) continue;
+            held == peerHeld && claim == peerClaim && svc == peerService) continue;
         peerBand = b; peerPort = pp; peerHearsUs = hears;
-        peerHeld = held; peerClaim = claim;
+        peerHeld = held; peerClaim = claim; peerService = svc;
         stateVer++;
         lcdDirty = true;              // конфликт мог появиться/исчезнуть
       }
@@ -84,7 +88,8 @@
       const uint8_t p[PEER_PKT_LEN] = {PEER_MAGIC0, PEER_MAGIC1, (uint8_t)sb,
                                       (uint8_t)sp,
                                       (uint8_t)(peerAlive | (mbHeld() << 1)),
-                                      (uint8_t)mbClaim(), cfgVer, cfgCrc};
+                                      (uint8_t)(mbClaim() | (testMode ? 0x80 : 0)),
+                                      cfgVer, cfgCrc};
       if (udp.beginPacket(peerIP, PEER_PORT)) {
         udp.write(p, sizeof(p));
         if (!udp.endPacket()) logEv('p', 1, 0);   // TX не ушёл

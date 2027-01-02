@@ -16,6 +16,8 @@
     uint8_t selectBlockReason(int8_t band, int8_t port) {
       if (testMode) return BLK_TEST;
       if (txHold) return BLK_TX;
+      if (peerService) return BLK_PSVC;   // пир щёлкает реле вручную —
+                                          // антенны в непредсказуемом состоянии
       if (band < 0) return BLK_NO_BAND;
       if (band != effBand()) return BLK_SRC;
       if (bandConflict()) return BLK_BAND;
@@ -97,7 +99,7 @@
       if (band < 0 || band >= BAND_COUNT) return 400;
       int8_t rp2 = (p >= 0) ? (int8_t)p : (int8_t)lastPort[band];
       uint8_t br = selectBlockReason(band, rp2);
-      if (br == BLK_TX || br == BLK_SRC || br == BLK_TEST) return 423;
+      if (br == BLK_TX || br == BLK_SRC || br == BLK_TEST || br == BLK_PSVC) return 423;
       if (br != BLK_NONE) return 409;
 
       /* ВЕБ-ВЫБОР ДИАПАЗОНА ОТКЛЮЧЁН — нет аппаратных средств смены диапазона,

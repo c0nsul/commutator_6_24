@@ -67,7 +67,16 @@
         if (!rateOk(rip, RL_C_SET, RL_SET_MS)) return sendErr(c, "429 Too Many Requests", "Слишком часто");
         int b = getParamInt(path, "band", -1);
         int p = getParamInt(path, "port", -1);
-        switch (doSelect(b, p)) {
+        uint16_t selrc = doSelect(b, p);
+        // 423 из-за обслуживания у пира — отдельное сообщение с ролью.
+        // txHold/testMode приоритетнее: их ветки ниже не трогаем.
+        if (selrc == 423 && peerService && !txHold && !testMode) {
+          char svcm[64];
+          snprintf(svcm, sizeof(svcm),
+                   "%s перевёл коммутатор на обслуживание", peerRoleName());
+          return sendErr(c, "423 Locked", svcm);
+        }
+        switch (selrc) {
           case 200: return redirect(c, "/");
           case 409: return sendErr(c, "409 Conflict", "Диапазон занят другим оператором");
           case 423: return sendErr(c, "423 Locked", txHold ? "TX — коммутация заморожена"
